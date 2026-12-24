@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run static Golda checks
+        run: python3 scripts/check_golda.py --strict-warnings src/main.gld
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Golda compiler from understratum/golda67
+        run: |
+          git clone --depth 1 https://github.com/understratum/golda67.git /tmp/golda67
+          cargo build --release --manifest-path /tmp/golda67/Cargo.toml
+          echo "/tmp/golda67/target/release" >> "$GITHUB_PATH"
+
+      - name: Build single multicall golda-utils binary
+        run: make build GOLDA=golda
+
+      - name: Inspect multicall binary
+        run: |
+          file build/golda-utils
+          ls -lh build/golda-utils
+          ./build/golda-utils --list | wc -l
+
+      - name: Run differential test suite vs GNU coreutils
+        run: python3 tests/test_coreutils.py --bin build/golda-utils

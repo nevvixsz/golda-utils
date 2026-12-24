@@ -1,0 +1,1413 @@
+// Commands: cat, head, tail, wc, tee, nl, cksum, seq
+
+// ---------- cat ----------
+struct CatOpts {
+    number: bool,
+    number_nonblank: bool,
+    squeeze_blank: bool,
+    show_ends: bool,
+    show_tabs: bool,
+    show_nonprint: bool,
+}
+
+fn cmd_cat_fd_raw(fd: int, prog: str, label: str) -> int {
+    let mut buf: [u8; 16384] = [u8(0); 16384]
+    let bv: &mut [u8] = &mut buf
+    let mut running = true
+    let mut status = 0
+    while running {
+        let n = host_read(fd, bv, 0, 16384)
+        if n < 0 {
+            gu_err_path(prog, label, n)
+            status = 1
+            running = false
+        } else if n == 0 {
+            running = false
+        } else {
+            let wr = gu_write_all(1, bv, 0, n)
+            if wr < 0 {
+                gu_err_path(prog, "write error", wr)
+                status = 1
+                running = false
+            }
+        }
+    }
+    return status
+}
+
+fn cmd_cat_push(out: &mut [u8], olen_ref: &mut [int], b: int) -> int {
+    let olen = olen_ref[0]
+    if olen >= len(out) {
+        let wr = gu_write_all(1, out, 0, olen)
+        if wr < 0 { return wr }
+        out[0] = u8(b & 255)
+        olen_ref[0] = 1
+        return 0
+    }
+    out[olen] = u8(b & 255)
+    olen_ref[0] = olen + 1
+    return 0
+}
+
+fn cmd_cat_push_int_tab(out: &mut [u8], olen_ref: &mut [int], num: int) -> int {
+    let mut tmp: [u8; 24] = [u8(0); 24]
+    let tv: &mut [u8] = &mut tmp
+    let dn = gu_fmt_int(num, tv)
+    let mut pad = 6 - dn
+    if pad < 0 { pad = 0 }
+    for p in 0..pad {
+        let r = cmd_cat_push(out, olen_ref, 32)
+        if r < 0 { return r }
+    }
+    for k in 0..dn {
+        let r = cmd_cat_push(out, olen_ref, i64(tv[k]))
+        if r < 0 { return r }
+    }
+    return cmd_cat_push(out, olen_ref, 9)
+}
+
+fn cmd_cat_fd_fmt(fd: int, opts: CatOpts, state: &mut [int], label: str) -> int {
+    // state: [line_num, at_line_start, prev_blank]
+    let mut rbuf: [u8; 16384] = [u8(0); 16384]
+    let rv: &mut [u8] = &mut rbuf
+    let mut obuf: [u8; 16384] = [u8(0); 16384]
+    let ov: &mut [u8] = &mut obuf
+    let mut olen_arr: [int; 1] = [0]
+    let olen_ref: &mut [int] = &mut olen_arr
+    let mut status = 0
+    let mut running = true
+    while running {
+        let n = host_read(fd, rv, 0, 16384)
+        if n < 0 {
+            gu_err_path("cat", label, n)
+            status = 1
+            running = false
+        } else if n == 0 {
+            running = false
+        } else {
+            for i in 0..n {
+                let b = i64(rv[i])
+                if state[1] != 0 {
+                    if b == 10 {
+                        if opts.squeeze_blank and state[2] != 0 {
+                            continue
+                        }
+                        state[2] = 1
+                        if opts.number and !opts.number_nonblank {
+                            let wr = cmd_cat_push_int_tab(ov, olen_ref, state[0])
+                            if wr < 0 { status = 1; running = false; break }
+                            state[0] = state[0] + 1
+                        }
+                        if opts.show_ends {
+                            if cmd_cat_push(ov, olen_ref, 36) < 0 { status = 1; running = false; break }
+                        }
+                        if cmd_cat_push(ov, olen_ref, 10) < 0 { status = 1; running = false; break }
+                        state[1] = 1
+                        continue
+                    } else {
+                        state[2] = 0
+                        if opts.number or opts.number_nonblank {
+                            let wr = cmd_cat_push_int_tab(ov, olen_ref, state[0])
+                            if wr < 0 { status = 1; running = false; break }
+                            state[0] = state[0] + 1
+                        }
+                        state[1] = 0
+                    }
+                }
+                if b == 10 {
+                    if opts.show_ends {
+                        if cmd_cat_push(ov, olen_ref, 36) < 0 { status = 1; running = false; break }
+                    }
+                    if cmd_cat_push(ov, olen_ref, 10) < 0 { status = 1; running = false; break }
+                    state[1] = 1
+                } else if b == 9 {
+                    if opts.show_tabs {
+                        if cmd_cat_push(ov, olen_ref, 94) < 0 { status = 1; running = false; break }
+                        if cmd_cat_push(ov, olen_ref, 73) < 0 { status = 1; running = false; break }
+                    } else {
+                        if cmd_cat_push(ov, olen_ref, 9) < 0 { status = 1; running = false; break }
+                    }
+                } else if opts.show_nonprint {
+                    let mut c = b
+                    if c >= 128 {
+                        if cmd_cat_push(ov, olen_ref, 77) < 0 { status = 1; running = false; break }
+                        if cmd_cat_push(ov, olen_ref, 45) < 0 { status = 1; running = false; break }
+                        c = c - 128
+                    }
+                    if c < 32 {
+                        if cmd_cat_push(ov, olen_ref, 94) < 0 { status = 1; running = false; break }
+                        if cmd_cat_push(ov, olen_ref, c + 64) < 0 { status = 1; running = false; break }
+                    } else if c == 127 {
+                        if cmd_cat_push(ov, olen_ref, 94) < 0 { status = 1; running = false; break }
+                        if cmd_cat_push(ov, olen_ref, 63) < 0 { status = 1; running = false; break }
+                    } else {
+                        if cmd_cat_push(ov, olen_ref, c) < 0 { status = 1; running = false; break }
+                    }
+                } else {
+                    if cmd_cat_push(ov, olen_ref, b) < 0 { status = 1; running = false; break }
+                }
+            }
+        }
+    }
+    if olen_ref[0] > 0 and status == 0 {
+        let wr = gu_write_all(1, ov, 0, olen_ref[0])
+        if wr < 0 {
+            gu_err_path("cat", "write error", wr)
+            return 1
+        }
+    }
+    return status
+}
+
+fn cmd_cat(arg_start: int, argc: int) -> int {
+    let mut number = false
+    let mut number_nonblank = false
+    let mut squeeze_blank = false
+    let mut show_ends = false
+    let mut show_tabs = false
+    let mut show_nonprint = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: cat [OPTION]... [FILE]...\nConcatenate FILE(s) to standard output.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--show-all") { show_nonprint = true; show_ends = true; show_tabs = true; i = i + 1 }
+        else if str_eq(a, "--number-nonblank") { number_nonblank = true; i = i + 1 }
+        else if str_eq(a, "--show-ends") { show_ends = true; i = i + 1 }
+        else if str_eq(a, "--number") { number = true; i = i + 1 }
+        else if str_eq(a, "--squeeze-blank") { squeeze_blank = true; i = i + 1 }
+        else if str_eq(a, "--show-tabs") { show_tabs = true; i = i + 1 }
+        else if str_eq(a, "--show-nonprinting") { show_nonprint = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 65 { show_nonprint = true; show_ends = true; show_tabs = true }
+                else if c == 98 { number_nonblank = true }
+                else if c == 101 { show_nonprint = true; show_ends = true }
+                else if c == 69 { show_ends = true }
+                else if c == 110 { number = true }
+                else if c == 115 { squeeze_blank = true }
+                else if c == 116 { show_nonprint = true; show_tabs = true }
+                else if c == 84 { show_tabs = true }
+                else if c == 117 { }
+                else if c == 118 { show_nonprint = true }
+                else { gu_err_invalid_opt("cat", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("cat", a)
+            return 1
+        } else {
+            break
+        }
+    }
+    let formatted = number or number_nonblank or squeeze_blank or show_ends or show_tabs or show_nonprint
+    let opts = new CatOpts {
+        number: number,
+        number_nonblank: number_nonblank,
+        squeeze_blank: squeeze_blank,
+        show_ends: show_ends,
+        show_tabs: show_tabs,
+        show_nonprint: show_nonprint,
+    }
+    let mut state: [int; 3] = [1, 1, 0]
+    let sv: &mut [int] = &mut state
+    let mut status = 0
+    if i >= argc {
+        if formatted { return cmd_cat_fd_fmt(0, opts, sv, "-") }
+        return cmd_cat_fd_raw(0, "cat", "-")
+    }
+    while i < argc {
+        let p = host_arg_at(i)
+        if str_eq(p, "-") {
+            let r = if formatted { cmd_cat_fd_fmt(0, opts, sv, "-") } else { cmd_cat_fd_raw(0, "cat", "-") }
+            if r != 0 { status = 1 }
+        } else {
+            let fd = host_open(p, 0)
+            if fd < 0 {
+                gu_err_path("cat", p, fd)
+                status = 1
+            } else {
+                let r = if formatted { cmd_cat_fd_fmt(fd, opts, sv, p) } else { cmd_cat_fd_raw(fd, "cat", p) }
+                if r != 0 { status = 1 }
+                let _c = host_close(fd)
+            }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- head ----------
+fn cmd_ht_parse_count(s: str, has_plus: &mut [int], has_minus: &mut [int]) -> GuParseInt {
+    has_plus[0] = 0
+    has_minus[0] = 0
+    if str_len(s) > 0 {
+        let f = str_byte_at(s, 0)
+        if f == 43 { has_plus[0] = 1; return gu_parse_size(str_slice(s, 1, str_len(s))) }
+        if f == 45 { has_minus[0] = 1; return gu_parse_size(str_slice(s, 1, str_len(s))) }
+    }
+    return gu_parse_size(s)
+}
+
+fn cmd_head_fd(fd: int, byte_mode: bool, count: int, from_end: bool, delim: int, label: str) -> int {
+    if count == 0 and !from_end { return 0 }
+    if !from_end {
+        let mut buf: [u8; 16384] = [u8(0); 16384]
+        let bv: &mut [u8] = &mut buf
+        let mut rem = count
+        let mut running = true
+        while running and rem > 0 {
+            let mut want = 16384
+            if byte_mode and rem < want { want = rem }
+            let n = host_read(fd, bv, 0, want)
+            if n < 0 { gu_err_path("head", label, n); return 1 }
+            if n == 0 { running = false }
+            else if byte_mode {
+                if gu_write_all(1, bv, 0, n) < 0 { return 1 }
+                rem = rem - n
+            } else {
+                let mut emit = n
+                for i in 0..n {
+                    if i64(bv[i]) == delim {
+                        rem = rem - 1
+                        if rem == 0 {
+                            emit = i + 1
+                            running = false
+                            break
+                        }
+                    }
+                }
+                if gu_write_all(1, bv, 0, emit) < 0 { return 1 }
+            }
+        }
+        return 0
+    }
+    // Negative count: emit all except the last `count` lines or bytes.
+    let mut meta: [int; 2] = [0, 0]
+    let mv: &mut [int] = &mut meta
+    let b = gu_pbuf_read_fd(fd, alloc_buf(512), 0, mv)
+    let used = mv[0]
+    let rerr = mv[1]
+    if rerr < 0 {
+        free_buf(b)
+        gu_err_path("head", label, rerr)
+        return 1
+    }
+    let wv: &[int] = slice_from_buf(b, buf_len(b))
+    let mut emit_end = used
+    if byte_mode {
+        emit_end = used - count
+        if emit_end < 0 { emit_end = 0 }
+    } else {
+        // GNU head -n -K: skip last K complete/partial lines.
+        let mut lines_left = count
+        let mut idx = used - 1
+        if idx >= 0 and gu_words_get_byte(wv, idx) == delim {
+            idx = idx - 1
+        }
+        emit_end = 0
+        while idx >= 0 {
+            if gu_words_get_byte(wv, idx) == delim {
+                lines_left = lines_left - 1
+                if lines_left == 0 {
+                    emit_end = idx + 1
+                    break
+                }
+            }
+            idx = idx - 1
+        }
+    }
+    let wr = gu_words_write_range(1, wv, 0, emit_end)
+    free_buf(b)
+    if wr < 0 { return 1 }
+    return 0
+}
+
+fn cmd_head(arg_start: int, argc: int) -> int {
+    let mut byte_mode = false
+    let mut count = 10
+    let mut from_end = false
+    let mut quiet = false
+    let mut verbose = false
+    let mut zero = false
+    let mut plus_arr: [int; 1] = [0]
+    let mut minus_arr: [int; 1] = [0]
+    let pv: &mut [int] = &mut plus_arr
+    let mv: &mut [int] = &mut minus_arr
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: head [OPTION]... [FILE]...\nPrint the first 10 lines of each FILE to standard output.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--quiet") or str_eq(a, "--silent") { quiet = true; verbose = false; i = i + 1 }
+        else if str_eq(a, "--verbose") { verbose = true; quiet = false; i = i + 1 }
+        else if str_eq(a, "--zero-terminated") { zero = true; i = i + 1 }
+        else if str_eq(a, "--lines") or str_eq(a, "--bytes") {
+            if i + 1 >= argc { gu_err_long_req_arg("head", a); return 1 }
+            let is_bytes = str_eq(a, "--bytes")
+            let r = cmd_ht_parse_count(host_arg_at(i + 1), pv, mv)
+            if !r.ok or r.value < 0 { gu_err_msg("head", "invalid number"); return 1 }
+            byte_mode = is_bytes
+            count = r.value
+            from_end = mv[0] != 0
+            i = i + 2
+        } else {
+            let ol = gu_long_opt_value(a, "--lines")
+            let ob = gu_long_opt_value(a, "--bytes")
+            let mut handled = false
+            match ol {
+                Some(v) => {
+                    let r = cmd_ht_parse_count(v, pv, mv)
+                    if !r.ok or r.value < 0 { gu_err_msg("head", "invalid number of lines"); return 1 }
+                    byte_mode = false; count = r.value; from_end = mv[0] != 0; i = i + 1; handled = true
+                },
+                None => {},
+            }
+            if !handled {
+                match ob {
+                    Some(v) => {
+                        let r = cmd_ht_parse_count(v, pv, mv)
+                        if !r.ok or r.value < 0 { gu_err_msg("head", "invalid number of bytes"); return 1 }
+                        byte_mode = true; count = r.value; from_end = mv[0] != 0; i = i + 1; handled = true
+                    },
+                    None => {},
+                }
+            }
+            if handled { continue }
+            if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+                let first_c = str_byte_at(a, 1)
+                if gu_is_digit(first_c) {
+                    let r = gu_parse_size(str_slice(a, 1, str_len(a)))
+                    if !r.ok or r.value < 0 { gu_err_msg("head", "invalid number of lines"); return 1 }
+                    byte_mode = false; count = r.value; from_end = false; i = i + 1
+                } else {
+                    let an = str_len(a)
+                    let mut j = 1
+                    while j < an {
+                        let c = str_byte_at(a, j)
+                        if c == 113 { quiet = true; verbose = false; j = j + 1 }
+                        else if c == 118 { verbose = true; quiet = false; j = j + 1 }
+                        else if c == 122 { zero = true; j = j + 1 }
+                        else if c == 110 or c == 99 {
+                            let mut val = ""
+                            if j + 1 < an {
+                                val = str_slice(a, j + 1, an)
+                            } else {
+                                if i + 1 >= argc { gu_err_opt_req_arg("head", c); return 1 }
+                                i = i + 1
+                                val = host_arg_at(i)
+                            }
+                            let r = cmd_ht_parse_count(val, pv, mv)
+                            if !r.ok or r.value < 0 { gu_err_msg("head", "invalid count"); return 1 }
+                            byte_mode = (c == 99)
+                            count = r.value
+                            from_end = mv[0] != 0
+                            break
+                        } else { gu_err_invalid_opt("head", c); return 1 }
+                    }
+                    i = i + 1
+                }
+            } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+                gu_err_unrec_opt("head", a); return 1
+            } else { break }
+        }
+    }
+    let delim = if zero { 0 } else { 10 }
+    let nfiles = argc - i
+    let mut show_hdr = nfiles > 1
+    if verbose { show_hdr = true } else if quiet { show_hdr = false }
+    if nfiles == 0 {
+        if show_hdr { let _w = gu_write_str(1, "==> standard input <==\n") }
+        return cmd_head_fd(0, byte_mode, count, from_end, delim, "-")
+    }
+    let mut status = 0
+    let mut first = true
+    while i < argc {
+        let p = host_arg_at(i)
+        let hdr = if str_eq(p, "-") { "standard input" } else { p }
+        let fd = if str_eq(p, "-") { 0 } else { host_open(p, 0) }
+        if fd < 0 {
+            gu_err_path("head", p, fd)
+            status = 1
+        } else {
+            if show_hdr {
+                if !first { let _w = gu_write_byte(1, 10) }
+                let _w1 = gu_write_str(1, "==> ")
+                let _w2 = gu_write_str(1, hdr)
+                let _w3 = gu_write_str(1, " <==\n")
+            }
+            first = false
+            if cmd_head_fd(fd, byte_mode, count, from_end, delim, p) != 0 { status = 1 }
+            if !str_eq(p, "-") { let _c = host_close(fd) }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- tail ----------
+fn cmd_tail_fd(fd: int, byte_mode: bool, count: int, from_start: bool, delim: int, label: str) -> int {
+    if from_start {
+        // +NUM: skip (NUM - 1) lines/bytes (if NUM == 0, treat as +1)
+        let mut skip = if count > 0 { count - 1 } else { 0 }
+        let mut buf: [u8; 16384] = [u8(0); 16384]
+        let bv: &mut [u8] = &mut buf
+        let mut running = true
+        while running {
+            let n = host_read(fd, bv, 0, 16384)
+            if n < 0 { gu_err_path("tail", label, n); return 1 }
+            if n == 0 { running = false }
+            else if skip == 0 {
+                if gu_write_all(1, bv, 0, n) < 0 { return 1 }
+            } else if byte_mode {
+                if skip >= n {
+                    skip = skip - n
+                } else {
+                    if gu_write_all(1, bv, skip, n - skip) < 0 { return 1 }
+                    skip = 0
+                }
+            } else {
+                let mut start_emit = n
+                for i in 0..n {
+                    if i64(bv[i]) == delim {
+                        skip = skip - 1
+                        if skip == 0 {
+                            start_emit = i + 1
+                            break
+                        }
+                    }
+                }
+                if start_emit < n {
+                    if gu_write_all(1, bv, start_emit, n - start_emit) < 0 { return 1 }
+                }
+            }
+        }
+        return 0
+    }
+    if count == 0 { return 0 }
+    // Fast seek path for regular files in byte mode
+    if byte_mode {
+        let mut st: [u8; 144] = [u8(0); 144]
+        if host_fstat(fd, &mut st) >= 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_REG {
+            let fsz = gu_le_i64(&st, 48)
+            let start_pos = if fsz > count { fsz - count } else { 0 }
+            if host_seek(fd, start_pos, 0) >= 0 {
+                return cmd_cat_fd_raw(fd, "tail", label)
+            }
+        }
+    }
+    let mut meta: [int; 2] = [0, 0]
+    let mv: &mut [int] = &mut meta
+    let b = gu_pbuf_read_fd(fd, alloc_buf(512), 0, mv)
+    let used = mv[0]
+    let rerr = mv[1]
+    if rerr < 0 {
+        free_buf(b)
+        gu_err_path("tail", label, rerr)
+        return 1
+    }
+    let wv: &[int] = slice_from_buf(b, buf_len(b))
+    let mut start_off = 0
+    if byte_mode {
+        if used > count { start_off = used - count }
+    } else if used > 0 {
+        let mut lines_need = count
+        let mut idx = used - 1
+        if gu_words_get_byte(wv, idx) == delim {
+            idx = idx - 1
+        }
+        while idx >= 0 {
+            if gu_words_get_byte(wv, idx) == delim {
+                lines_need = lines_need - 1
+                if lines_need == 0 {
+                    start_off = idx + 1
+                    break
+                }
+            }
+            idx = idx - 1
+        }
+    }
+    let wr = gu_words_write_range(1, wv, start_off, used - start_off)
+    free_buf(b)
+    if wr < 0 { return 1 }
+    return 0
+}
+
+fn cmd_tail(arg_start: int, argc: int) -> int {
+    let mut byte_mode = false
+    let mut count = 10
+    let mut from_start = false
+    let mut quiet = false
+    let mut verbose = false
+    let mut zero = false
+    let mut plus_arr: [int; 1] = [0]
+    let mut minus_arr: [int; 1] = [0]
+    let pv: &mut [int] = &mut plus_arr
+    let mv: &mut [int] = &mut minus_arr
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: tail [OPTION]... [FILE]...\nPrint the last 10 lines of each FILE to standard output.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--quiet") or str_eq(a, "--silent") { quiet = true; verbose = false; i = i + 1 }
+        else if str_eq(a, "--verbose") { verbose = true; quiet = false; i = i + 1 }
+        else if str_eq(a, "--zero-terminated") { zero = true; i = i + 1 }
+        else if str_eq(a, "--lines") or str_eq(a, "--bytes") {
+            if i + 1 >= argc { gu_err_long_req_arg("tail", a); return 1 }
+            let r = cmd_ht_parse_count(host_arg_at(i + 1), pv, mv)
+            if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number"); return 1 }
+            byte_mode = str_eq(a, "--bytes")
+            count = r.value
+            from_start = pv[0] != 0
+            i = i + 2
+        } else {
+            let ol = gu_long_opt_value(a, "--lines")
+            let ob = gu_long_opt_value(a, "--bytes")
+            let mut handled = false
+            match ol {
+                Some(v) => {
+                    let r = cmd_ht_parse_count(v, pv, mv)
+                    if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number of lines"); return 1 }
+                    byte_mode = false; count = r.value; from_start = pv[0] != 0; i = i + 1; handled = true
+                },
+                None => {},
+            }
+            if !handled {
+                match ob {
+                    Some(v) => {
+                        let r = cmd_ht_parse_count(v, pv, mv)
+                        if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number of bytes"); return 1 }
+                        byte_mode = true; count = r.value; from_start = pv[0] != 0; i = i + 1; handled = true
+                    },
+                    None => {},
+                }
+            }
+            if handled { continue }
+            if str_len(a) >= 2 and str_byte_at(a, 0) == 43 {
+                let r = gu_parse_size(str_slice(a, 1, str_len(a)))
+                if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number of lines"); return 1 }
+                byte_mode = false; count = r.value; from_start = true; i = i + 1
+            } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+                if gu_is_digit(str_byte_at(a, 1)) {
+                    let r = gu_parse_size(str_slice(a, 1, str_len(a)))
+                    if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number of lines"); return 1 }
+                    byte_mode = false; count = r.value; from_start = false; i = i + 1
+                } else {
+                    let an = str_len(a)
+                    let mut j = 1
+                    while j < an {
+                        let c = str_byte_at(a, j)
+                        if c == 113 { quiet = true; verbose = false; j = j + 1 }
+                        else if c == 118 { verbose = true; quiet = false; j = j + 1 }
+                        else if c == 122 { zero = true; j = j + 1 }
+                        else if c == 110 or c == 99 {
+                            let mut val = ""
+                            if j + 1 < an {
+                                val = str_slice(a, j + 1, an)
+                            } else {
+                                if i + 1 >= argc { gu_err_opt_req_arg("tail", c); return 1 }
+                                i = i + 1
+                                val = host_arg_at(i)
+                            }
+                            let r = cmd_ht_parse_count(val, pv, mv)
+                            if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid count"); return 1 }
+                            byte_mode = (c == 99)
+                            count = r.value
+                            from_start = pv[0] != 0
+                            break
+                        } else { gu_err_invalid_opt("tail", c); return 1 }
+                    }
+                    i = i + 1
+                }
+            } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+                gu_err_unrec_opt("tail", a); return 1
+            } else { break }
+        }
+    }
+    let delim = if zero { 0 } else { 10 }
+    let nfiles = argc - i
+    let mut show_hdr = nfiles > 1
+    if verbose { show_hdr = true } else if quiet { show_hdr = false }
+    if nfiles == 0 {
+        if show_hdr { let _w = gu_write_str(1, "==> standard input <==\n") }
+        return cmd_tail_fd(0, byte_mode, count, from_start, delim, "-")
+    }
+    let mut status = 0
+    let mut first = true
+    while i < argc {
+        let p = host_arg_at(i)
+        let hdr = if str_eq(p, "-") { "standard input" } else { p }
+        let fd = if str_eq(p, "-") { 0 } else { host_open(p, 0) }
+        if fd < 0 {
+            gu_err_path("tail", p, fd)
+            status = 1
+        } else {
+            if show_hdr {
+                if !first { let _w = gu_write_byte(1, 10) }
+                let _w1 = gu_write_str(1, "==> ")
+                let _w2 = gu_write_str(1, hdr)
+                let _w3 = gu_write_str(1, " <==\n")
+            }
+            first = false
+            if cmd_tail_fd(fd, byte_mode, count, from_start, delim, p) != 0 { status = 1 }
+            if !str_eq(p, "-") { let _c = host_close(fd) }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- wc ----------
+fn cmd_wc_count_fd(fd: int, counts: &mut [int], label: str) -> int {
+    // counts: [lines, words, bytes, chars, max_line_len]
+    let mut buf: [u8; 16384] = [u8(0); 16384]
+    let bv: &mut [u8] = &mut buf
+    let mut lines = 0
+    let mut words = 0
+    let mut bytes = 0
+    let mut chars = 0
+    let mut max_len = 0
+    let mut cur_len = 0
+    let mut in_word = false
+    let mut running = true
+    while running {
+        let n = host_read(fd, bv, 0, 16384)
+        if n < 0 {
+            gu_err_path("wc", label, n)
+            return -1
+        }
+        if n == 0 { running = false }
+        else {
+            bytes = bytes + n
+            for i in 0..n {
+                let b = i64(bv[i])
+                // UTF-8 leading/ASCII byte (not continuation 10xxxxxx)
+                if (b & 192) != 128 {
+                    chars = chars + 1
+                }
+                if b == 10 {
+                    lines = lines + 1
+                    if cur_len > max_len { max_len = cur_len }
+                    cur_len = 0
+                    in_word = false
+                } else if b == 13 or b == 12 {
+                    if cur_len > max_len { max_len = cur_len }
+                    cur_len = 0
+                    in_word = false
+                } else if b == 9 {
+                    cur_len = cur_len + (8 - (cur_len & 7))
+                    in_word = false
+                } else if b == 32 or b == 11 {
+                    if b == 32 { cur_len = cur_len + 1 }
+                    in_word = false
+                } else {
+                    if b >= 32 and b < 127 { cur_len = cur_len + 1 }
+                    else if (b & 192) == 192 { cur_len = cur_len + 1 }
+                    if !in_word {
+                        words = words + 1
+                        in_word = true
+                    }
+                }
+            }
+        }
+    }
+    if cur_len > max_len { max_len = cur_len }
+    counts[0] = lines
+    counts[1] = words
+    counts[2] = bytes
+    counts[3] = chars
+    counts[4] = max_len
+    return 0
+}
+
+fn cmd_wc_digits(v: int) -> int {
+    let mut x = v
+    if x <= 0 { return 1 }
+    let mut d = 0
+    while x > 0 {
+        x = div_or(x, 10, 0)
+        d = d + 1
+    }
+    return d
+}
+
+fn cmd_wc_print_row(counts: &[int], mask: int, width: int, label: str, show_label: bool) {
+    let mut first = true
+    if (mask & 1) != 0 {
+        let _w = gu_write_int_padded(1, counts[0], width, 32)
+        first = false
+    }
+    if (mask & 2) != 0 {
+        if !first { let _s = gu_write_byte(1, 32) }
+        let _w = gu_write_int_padded(1, counts[1], width, 32)
+        first = false
+    }
+    if (mask & 8) != 0 {
+        if !first { let _s = gu_write_byte(1, 32) }
+        let _w = gu_write_int_padded(1, counts[3], width, 32)
+        first = false
+    }
+    if (mask & 4) != 0 {
+        if !first { let _s = gu_write_byte(1, 32) }
+        let _w = gu_write_int_padded(1, counts[2], width, 32)
+        first = false
+    }
+    if (mask & 16) != 0 {
+        if !first { let _s = gu_write_byte(1, 32) }
+        let _w = gu_write_int_padded(1, counts[4], width, 32)
+    }
+    if show_label {
+        let _s = gu_write_byte(1, 32)
+        let _p = gu_write_str(1, label)
+    }
+    let _nl = gu_write_byte(1, 10)
+}
+
+fn cmd_wc(arg_start: int, argc: int) -> int {
+    let mut mask = 0 // 1=l, 2=w, 4=c, 8=m, 16=L
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: wc [OPTION]... [FILE]...\nPrint newline, word, and byte counts for each FILE.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--lines") { mask = mask | 1; i = i + 1 }
+        else if str_eq(a, "--words") { mask = mask | 2; i = i + 1 }
+        else if str_eq(a, "--bytes") { mask = mask | 4; i = i + 1 }
+        else if str_eq(a, "--chars") { mask = mask | 8; i = i + 1 }
+        else if str_eq(a, "--max-line-length") { mask = mask | 16; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 108 { mask = mask | 1 }
+                else if c == 119 { mask = mask | 2 }
+                else if c == 99 { mask = mask | 4 }
+                else if c == 109 { mask = mask | 8 }
+                else if c == 76 { mask = mask | 16 }
+                else { gu_err_invalid_opt("wc", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("wc", a); return 1
+        } else { break }
+    }
+    if mask == 0 { mask = 7 } // -lwc
+    let nfields = (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1) + ((mask >> 3) & 1) + ((mask >> 4) & 1)
+    let nfiles = argc - i
+    let mut row: [int; 5] = [0; 5]
+    let rv: &mut [int] = &mut row
+    if nfiles == 0 {
+        if cmd_wc_count_fd(0, rv, "-") < 0 { return 1 }
+        let mut w = 1
+        if nfields > 1 {
+            w = 7
+            let mut mx = rv[0]
+            if rv[1] > mx { mx = rv[1] }
+            if rv[2] > mx { mx = rv[2] }
+            let d = cmd_wc_digits(mx)
+            if d > w { w = d }
+        }
+        cmd_wc_print_row(rv, mask, w, "", false)
+        return 0
+    }
+    // Store counts for up to 256 files so column width matches GNU wc
+    let mut status = 0
+    let mut totals: [int; 5] = [0; 5]
+    let tv: &mut [int] = &mut totals
+    let mut all_counts: [int; 1280] = [0; 1280]
+    let av: &mut [int] = &mut all_counts
+    let mut ok_flag: [int; 256] = [0; 256]
+    let ov: &mut [int] = &mut ok_flag
+    let first_idx = i
+    let mut processed = 0
+    while i < argc and processed < 256 {
+        let p = host_arg_at(i)
+        let fd = if str_eq(p, "-") { 0 } else { host_open(p, 0) }
+        if fd < 0 {
+            gu_err_path("wc", p, fd)
+            status = 1
+        } else {
+            if cmd_wc_count_fd(fd, rv, p) == 0 {
+                ov[processed] = 1
+                let base = processed * 5
+                for k in 0..5 {
+                    av[base + k] = rv[k]
+                }
+                tv[0] = tv[0] + rv[0]
+                tv[1] = tv[1] + rv[1]
+                tv[2] = tv[2] + rv[2]
+                tv[3] = tv[3] + rv[3]
+                if rv[4] > tv[4] { tv[4] = rv[4] }
+            } else {
+                status = 1
+            }
+            if !str_eq(p, "-") { let _c = host_close(fd) }
+        }
+        processed = processed + 1
+        i = i + 1
+    }
+    let mut width = 1
+    if nfields > 1 or nfiles > 1 {
+        let mut mx = tv[2]
+        if tv[3] > mx { mx = tv[3] }
+        if tv[1] > mx { mx = tv[1] }
+        if tv[0] > mx { mx = tv[0] }
+        if tv[4] > mx { mx = tv[4] }
+        width = cmd_wc_digits(mx)
+        if nfields == 1 and width < 1 { width = 1 }
+    }
+    for idx in 0..processed {
+        if ov[idx] != 0 {
+            let base = idx * 5
+            for k in 0..5 { rv[k] = av[base + k] }
+            cmd_wc_print_row(rv, mask, width, host_arg_at(first_idx + idx), true)
+        }
+    }
+    if nfiles > 1 {
+        cmd_wc_print_row(tv, mask, width, "total", true)
+    }
+    return status
+}
+
+// ---------- tee ----------
+fn cmd_tee(arg_start: int, argc: int) -> int {
+    let mut append = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: tee [OPTION]... [FILE]...\nCopy standard input to each FILE, and also to standard output.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--append") { append = true; i = i + 1 }
+        else if str_eq(a, "--ignore-interrupts") { i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 97 { append = true }
+                else if c == 105 { }
+                else { gu_err_invalid_opt("tee", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("tee", a); return 1
+        } else { break }
+    }
+    let mut fds: [int; 65] = [-1; 65]
+    let fv: &mut [int] = &mut fds
+    fv[0] = 1 // stdout
+    let mut nfds = 1
+    let mut status = 0
+    while i < argc and nfds < 65 {
+        let p = host_arg_at(i)
+        if str_eq(p, "-") {
+            fv[nfds] = 1
+            nfds = nfds + 1
+        } else {
+            let mode = if append { 3 } else { 1 }
+            let fd = host_open(p, mode)
+            if fd < 0 {
+                gu_err_path("tee", p, fd)
+                status = 1
+            } else {
+                if append { let _s = host_seek(fd, 0, 2) }
+                fv[nfds] = fd
+                nfds = nfds + 1
+            }
+        }
+        i = i + 1
+    }
+    let mut buf: [u8; 16384] = [u8(0); 16384]
+    let bv: &mut [u8] = &mut buf
+    let mut running = true
+    while running {
+        let n = host_read(0, bv, 0, 16384)
+        if n < 0 {
+            gu_err_path("tee", "standard input", n)
+            status = 1
+            running = false
+        } else if n == 0 {
+            running = false
+        } else {
+            for k in 0..nfds {
+                if fv[k] >= 0 {
+                    let wr = gu_write_all(fv[k], bv, 0, n)
+                    if wr < 0 {
+                        gu_err_path("tee", "write error", wr)
+                        status = 1
+                        if fv[k] != 1 { let _c = host_close(fv[k]) }
+                        fv[k] = -1
+                    }
+                }
+            }
+        }
+    }
+    for k in 1..nfds {
+        if fv[k] >= 0 and fv[k] != 1 {
+            if host_close(fv[k]) < 0 { status = 1 }
+        }
+    }
+    return status
+}
+
+// ---------- nl ----------
+fn cmd_nl_emit_num(num: int, fmt: int, width: int, sep: str) {
+    // fmt: 0=rn, 1=ln, 2=rz
+    let mut tmp: [u8; 32] = [u8(0); 32]
+    let tv: &mut [u8] = &mut tmp
+    let dn = gu_fmt_int(num, tv)
+    if fmt == 1 {
+        let _w = gu_write_padded(1, tv, dn, width, 32, true)
+    } else if fmt == 2 {
+        let mut neg = false
+        let mut start = 0
+        if dn > 0 and i64(tv[0]) == 45 {
+            neg = true
+            start = 1
+        }
+        if neg {
+            let _m = gu_write_byte(1, 45)
+            let mut pad = width - dn
+            if pad < 0 { pad = 0 }
+            for p in 0..pad { let _z = gu_write_byte(1, 48) }
+            let _r = gu_write_all(1, tv, start, dn - start)
+        } else {
+            let _w = gu_write_padded(1, tv, dn, width, 48, false)
+        }
+    } else {
+        let _w = gu_write_padded(1, tv, dn, width, 32, false)
+    }
+    let _s = gu_write_str(1, sep)
+}
+
+fn cmd_nl_fd(fd: int, body_style: int, fmt: int, width: int, sep: str, start_num: int, incr: int, label: str) -> int {
+    // body_style: 0=t (non-empty), 1=a (all), 2=n (none)
+    let mut rbuf: [u8; 16384] = [u8(0); 16384]
+    let rv: &mut [u8] = &mut rbuf
+    let mut line_num = start_num
+    let mut line_buf: [u8; 8192] = [u8(0); 8192]
+    let lv: &mut [u8] = &mut line_buf
+    let mut llen = 0
+    let mut running = true
+    while running {
+        let n = host_read(fd, rv, 0, 16384)
+        if n < 0 { gu_err_path("nl", label, n); return 1 }
+        if n == 0 { running = false }
+        else {
+            for i in 0..n {
+                let b = i64(rv[i])
+                if b == 10 {
+                    let mut do_num = false
+                    if body_style == 1 { do_num = true }
+                    else if body_style == 0 { do_num = llen > 0 }
+                    if do_num {
+                        cmd_nl_emit_num(line_num, fmt, width, sep)
+                        line_num = line_num + incr
+                    } else {
+                        let spaces = width + str_len(sep)
+                        for p in 0..spaces { let _sp = gu_write_byte(1, 32) }
+                    }
+                    let _w = gu_write_all(1, lv, 0, llen)
+                    let _nl = gu_write_byte(1, 10)
+                    llen = 0
+                } else {
+                    if llen < 8192 {
+                        lv[llen] = u8(b & 255)
+                        llen = llen + 1
+                    }
+                }
+            }
+        }
+    }
+    if llen > 0 {
+        let do_num = body_style != 2
+        if do_num { cmd_nl_emit_num(line_num, fmt, width, sep) }
+        let _w = gu_write_all(1, lv, 0, llen)
+        let _nl = gu_write_byte(1, 10)
+    }
+    return 0
+}
+
+fn cmd_nl(arg_start: int, argc: int) -> int {
+    let mut body_style = 0 // t
+    let mut fmt = 0        // rn
+    let mut width = 6
+    let mut sep = "\t"
+    let mut start_num = 1
+    let mut incr = 1
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: nl [OPTION]... [FILE]...\nWrite each FILE to standard output, with line numbers added.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--no-renumber") { i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            let c = str_byte_at(a, 1)
+            if c == 112 { i = i + 1 }
+            else if c == 98 or c == 110 or c == 119 or c == 115 or c == 118 or c == 105 {
+                let mut val = ""
+                if str_len(a) > 2 {
+                    val = str_slice(a, 2, str_len(a))
+                } else {
+                    if i + 1 >= argc { gu_err_opt_req_arg("nl", c); return 1 }
+                    i = i + 1
+                    val = host_arg_at(i)
+                }
+                if c == 98 {
+                    if str_eq(val, "t") { body_style = 0 }
+                    else if str_eq(val, "a") { body_style = 1 }
+                    else if str_eq(val, "n") { body_style = 2 }
+                    else { gu_err_msg("nl", "invalid body numbering style"); return 1 }
+                } else if c == 110 {
+                    if str_eq(val, "rn") { fmt = 0 }
+                    else if str_eq(val, "ln") { fmt = 1 }
+                    else if str_eq(val, "rz") { fmt = 2 }
+                    else { gu_err_msg("nl", "invalid line numbering format"); return 1 }
+                } else if c == 119 {
+                    let r = gu_parse_int(val)
+                    if !r.ok or r.value < 1 { gu_err_msg("nl", "invalid line number field width"); return 1 }
+                    width = r.value
+                } else if c == 115 {
+                    sep = val
+                } else if c == 118 {
+                    let r = gu_parse_int(val)
+                    if !r.ok { gu_err_msg("nl", "invalid starting line number"); return 1 }
+                    start_num = r.value
+                } else if c == 105 {
+                    let r = gu_parse_int(val)
+                    if !r.ok { gu_err_msg("nl", "invalid line number increment"); return 1 }
+                    incr = r.value
+                }
+                i = i + 1
+            } else { gu_err_invalid_opt("nl", c); return 1 }
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("nl", a); return 1
+        } else { break }
+    }
+    if i >= argc {
+        return cmd_nl_fd(0, body_style, fmt, width, sep, start_num, incr, "-")
+    }
+    let mut status = 0
+    while i < argc {
+        let p = host_arg_at(i)
+        if str_eq(p, "-") {
+            if cmd_nl_fd(0, body_style, fmt, width, sep, start_num, incr, "-") != 0 { status = 1 }
+        } else {
+            let fd = host_open(p, 0)
+            if fd < 0 { gu_err_path("nl", p, fd); status = 1 }
+            else {
+                if cmd_nl_fd(fd, body_style, fmt, width, sep, start_num, incr, p) != 0 { status = 1 }
+                let _c = host_close(fd)
+            }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- cksum (POSIX CRC-32) ----------
+fn cmd_cksum_step(crc: int, byte_val: int) -> int {
+    let mut c = crc ^ ((byte_val & 255) << 24)
+    for b in 0..8 {
+        if (c & 2147483648) != 0 {
+            c = ((c << 1) ^ 79764919) & 4294967295
+        } else {
+            c = (c << 1) & 4294967295
+        }
+    }
+    return c & 4294967295
+}
+
+fn cmd_cksum_fd(fd: int, label: str, show_name: bool) -> int {
+    let mut buf: [u8; 16384] = [u8(0); 16384]
+    let bv: &mut [u8] = &mut buf
+    let mut crc = 0
+    let mut total = 0
+    let mut running = true
+    while running {
+        let n = host_read(fd, bv, 0, 16384)
+        if n < 0 { gu_err_path("cksum", label, n); return 1 }
+        if n == 0 { running = false }
+        else {
+            total = total + n
+            for i in 0..n {
+                crc = cmd_cksum_step(crc, i64(bv[i]))
+            }
+        }
+    }
+    let mut rem = total
+    while rem > 0 {
+        crc = cmd_cksum_step(crc, rem & 255)
+        rem = rem >> 8
+    }
+    crc = (crc ^ 4294967295) & 4294967295
+    let _w1 = gu_write_int(1, crc)
+    let _sp = gu_write_byte(1, 32)
+    let _w2 = gu_write_int(1, total)
+    if show_name {
+        let _sp2 = gu_write_byte(1, 32)
+        let _n = gu_write_str(1, label)
+    }
+    let _nl = gu_write_byte(1, 10)
+    return 0
+}
+
+fn cmd_cksum(arg_start: int, argc: int) -> int {
+    let mut i = arg_start
+    if i < argc and str_eq(host_arg_at(i), "--") { i = i + 1 }
+    else if argc - i == 1 {
+        let a = host_arg_at(i)
+        if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: cksum [FILE]...\nPrint POSIX CRC checksum and byte counts of each FILE.\n")
+            return 0
+        }
+        if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+    }
+    if i >= argc {
+        return cmd_cksum_fd(0, "-", false)
+    }
+    let mut status = 0
+    while i < argc {
+        let p = host_arg_at(i)
+        if str_eq(p, "-") {
+            if cmd_cksum_fd(0, "-", true) != 0 { status = 1 }
+        } else {
+            let fd = host_open(p, 0)
+            if fd < 0 { gu_err_path("cksum", p, fd); status = 1 }
+            else {
+                if cmd_cksum_fd(fd, p, true) != 0 { status = 1 }
+                let _c = host_close(fd)
+            }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- seq (exact scaled decimal arithmetic) ----------
+struct SeqNum {
+    ok: bool,
+    neg: bool,
+    whole: int,
+    frac: int,
+    prec: int,
+}
+
+fn cmd_seq_parse_num(s: str) -> SeqNum {
+    let n = str_len(s)
+    if n == 0 { return new SeqNum { ok: false, neg: false, whole: 0, frac: 0, prec: 0 } }
+    let mut i = 0
+    let mut neg = false
+    if str_byte_at(s, 0) == 45 { neg = true; i = 1 }
+    else if str_byte_at(s, 0) == 43 { i = 1 }
+    let mut whole = 0
+    let mut frac = 0
+    let mut prec = 0
+    let mut saw_digit = false
+    while i < n and gu_is_digit(str_byte_at(s, i)) {
+        saw_digit = true
+        let d = str_byte_at(s, i) - 48
+        if whole > div_or(922337203685477580 - d, 10, 0) {
+            return new SeqNum { ok: false, neg: false, whole: 0, frac: 0, prec: 0 }
+        }
+        whole = whole * 10 + d
+        i = i + 1
+    }
+    if i < n and str_byte_at(s, i) == 46 {
+        i = i + 1
+        while i < n and gu_is_digit(str_byte_at(s, i)) {
+            saw_digit = true
+            if prec >= 9 { return new SeqNum { ok: false, neg: false, whole: 0, frac: 0, prec: 0 } }
+            frac = frac * 10 + (str_byte_at(s, i) - 48)
+            prec = prec + 1
+            i = i + 1
+        }
+    }
+    if !saw_digit or i != n {
+        return new SeqNum { ok: false, neg: false, whole: 0, frac: 0, prec: 0 }
+    }
+    return new SeqNum { ok: true, neg: neg, whole: whole, frac: frac, prec: prec }
+}
+
+fn cmd_seq_pow10(p: int) -> int {
+    let mut v = 1
+    for i in 0..p { v = v * 10 }
+    return v
+}
+
+fn cmd_seq_scale(num: SeqNum, target_prec: int) -> int {
+    let mut f = num.frac
+    for i in num.prec..target_prec { f = f * 10 }
+    let mag = num.whole * cmd_seq_pow10(target_prec) + f
+    if num.neg and mag != 0 { return 0 - mag }
+    return mag
+}
+
+fn cmd_seq_fmt(val: int, prec: int, min_width: int, out: &mut [u8]) -> int {
+    let mut tmp: [u8; 64] = [u8(0); 64]
+    let tv: &mut [u8] = &mut tmp
+    let mut neg = false
+    let mut mag = val
+    if mag < 0 { neg = true; mag = 0 - mag }
+    let scale = cmd_seq_pow10(prec)
+    let whole = div_or(mag, scale, 0)
+    let frac = mod_or(mag, scale, 0)
+    let mut pos = 0
+    if neg { tv[0] = u8(45); pos = 1 }
+    let mut wb: [u8; 24] = [u8(0); 24]
+    let wv: &mut [u8] = &mut wb
+    let wn = gu_fmt_int(whole, wv)
+    let cur_total = pos + wn + (if prec > 0 { 1 + prec } else { 0 })
+    let mut pad = min_width - cur_total
+    if pad < 0 { pad = 0 }
+    for p in 0..pad {
+        if pos < 64 { tv[pos] = u8(48); pos = pos + 1 }
+    }
+    for k in 0..wn {
+        if pos < 64 { tv[pos] = wv[k]; pos = pos + 1 }
+    }
+    if prec > 0 and pos < 64 {
+        tv[pos] = u8(46)
+        pos = pos + 1
+        let mut fb: [u8; 24] = [u8(0); 24]
+        let fv: &mut [u8] = &mut fb
+        let fn_len = gu_fmt_int(frac, fv)
+        let mut zpad = prec - fn_len
+        if zpad < 0 { zpad = 0 }
+        for z in 0..zpad {
+            if pos < 64 { tv[pos] = u8(48); pos = pos + 1 }
+        }
+        for k in 0..fn_len {
+            if pos < 64 { tv[pos] = fv[k]; pos = pos + 1 }
+        }
+    }
+    let mut n = pos
+    if n > len(out) { n = len(out) }
+    for k in 0..n { out[k] = tv[k] }
+    return n
+}
+
+fn cmd_seq(arg_start: int, argc: int) -> int {
+    let mut sep = "\n"
+    let mut equal_width = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: seq [OPTION]... LAST\n  or:  seq [OPTION]... FIRST LAST\n  or:  seq [OPTION]... FIRST INCREMENT LAST\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--equal-width") or str_eq(a, "-w") { equal_width = true; i = i + 1 }
+        else if str_eq(a, "--separator") or str_eq(a, "-s") {
+            if i + 1 >= argc { gu_err_msg("seq", "option requires an argument -- 's'"); return 1 }
+            sep = host_arg_at(i + 1)
+            i = i + 2
+        } else {
+            let os = gu_long_opt_value(a, "--separator")
+            match os {
+                Some(v) => { sep = v; i = i + 1 },
+                None => {
+                    if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 and !gu_is_digit(str_byte_at(a, 1)) and str_byte_at(a, 1) != 46 {
+                        if str_byte_at(a, 1) == 115 {
+                            sep = str_slice(a, 2, str_len(a))
+                            i = i + 1
+                        } else {
+                            gu_err_invalid_opt("seq", str_byte_at(a, 1))
+                            return 1
+                        }
+                    } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+                        gu_err_unrec_opt("seq", a); return 1
+                    } else { break }
+                },
+            }
+        }
+    }
+    let rem = argc - i
+    if rem == 0 { gu_err_msg("seq", "missing operand"); return 1 }
+    if rem > 3 { gu_err_msg("seq", "extra operand"); return 1 }
+    let s_first = if rem == 1 { "1" } else { host_arg_at(i) }
+    let s_incr = if rem == 3 { host_arg_at(i + 1) } else { "1" }
+    let s_last = host_arg_at(i + rem - 1)
+    let nf = cmd_seq_parse_num(s_first)
+    let ni = cmd_seq_parse_num(s_incr)
+    let nl = cmd_seq_parse_num(s_last)
+    if !nf.ok or !ni.ok or !nl.ok {
+        gu_err_msg("seq", "invalid floating point argument")
+        return 1
+    }
+    let mut prec = nf.prec
+    if ni.prec > prec { prec = ni.prec }
+    if nl.prec > prec { prec = nl.prec }
+    let v_first = cmd_seq_scale(nf, prec)
+    let v_incr = cmd_seq_scale(ni, prec)
+    let v_last = cmd_seq_scale(nl, prec)
+    if v_incr == 0 {
+        gu_err_msg("seq", "invalid Zero increment value: '0'")
+        return 1
+    }
+    let mut width = 0
+    let mut obuf: [u8; 64] = [u8(0); 64]
+    let ov: &mut [u8] = &mut obuf
+    if equal_width {
+        let w1 = cmd_seq_fmt(v_first, prec, 0, ov)
+        // Find actual last emitted value
+        let mut last_val = v_first
+        if (v_incr > 0 and v_first <= v_last) or (v_incr < 0 and v_first >= v_last) {
+            let steps = div_or(v_last - v_first, v_incr, 0)
+            last_val = v_first + steps * v_incr
+        }
+        let w2 = cmd_seq_fmt(last_val, prec, 0, ov)
+        width = if w1 > w2 { w1 } else { w2 }
+    }
+    let mut cur = v_first
+    let mut first_out = true
+    let mut running = true
+    while running {
+        if v_incr > 0 and cur > v_last { break }
+        if v_incr < 0 and cur < v_last { break }
+        if !first_out {
+            if gu_write_str(1, sep) < 0 { return 1 }
+        }
+        first_out = false
+        let n = cmd_seq_fmt(cur, prec, width, ov)
+        if gu_write_all(1, ov, 0, n) < 0 { return 1 }
+        if v_incr > 0 and cur > 9223372036854775807 - v_incr { running = false }
+        else if v_incr < 0 and cur < (-9223372036854775807 - 1) - v_incr { running = false }
+        else { cur = cur + v_incr }
+    }
+    if !first_out {
+        if gu_write_byte(1, 10) < 0 { return 1 }
+    }
+    return 0
+}

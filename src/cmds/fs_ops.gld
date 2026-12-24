@@ -1,0 +1,1145 @@
+// Commands: mkdir, rmdir, rm, ln, chmod, truncate, cp, mv
+// Note on Golda runtime bounds:
+//   - host_mkdir / host_chmod accept mode bits 0..0777 (0..511); modes > 0777
+//     return an honest error instead of silently dropping suid/sgid/sticky.
+//   - Directory recursion collects entry names before mutating/recursing so
+//     directory stream offsets remain valid.
+
+// ---------- mkdir ----------
+fn cmd_mkdir_one(path: str, parents: bool, mode: int, verbose: bool) -> int {
+    let mut pb: [u8; 4096] = [u8(0); 4096]
+    let pv: &mut [u8] = &mut pb
+    let plen = gu_str_copy_to(path, pv)
+    if plen <= 0 {
+        gu_err_verb_path("mkdir", "cannot create directory", path, -2)
+        return 1
+    }
+    if !parents {
+        let r = gu_mkdir_slice(pv, plen, mode)
+        if r < 0 {
+            gu_err_verb_path("mkdir", "cannot create directory", path, r)
+            return 1
+        }
+        if verbose {
+            let _1 = gu_write_str(1, "mkdir: created directory '")
+            let _2 = gu_write_str(1, path)
+            let _3 = gu_write_str_nl(1, "'")
+        }
+        return 0
+    }
+    // Trim trailing slashes (keeping root "/")
+    let mut eff = plen
+    while eff > 1 and i64(pv[eff - 1]) == 47 { eff = eff - 1 }
+    let mut pos = 0
+    if i64(pv[0]) == 47 { pos = 1 }
+    let mut st: [u8; 144] = [u8(0); 144]
+    while pos < eff {
+        while pos < eff and i64(pv[pos]) != 47 { pos = pos + 1 }
+        let is_last = (pos == eff)
+        let mk_mode = if is_last { mode } else { 511 }
+        let r = gu_mkdir_slice(pv, pos, mk_mode)
+        if r == 0 {
+            if verbose {
+                let _1 = gu_write_str(1, "mkdir: created directory '")
+                let _2 = gu_write_all(1, pv, 0, pos)
+                let _3 = gu_write_str_nl(1, "'")
+            }
+        } else if r == -17 {
+            if gu_stat_follow_slice(pv, pos, &mut st) < 0 or gu_stat_kind(gu_le_u32(&st, 24)) != GU_FT_DIR {
+                gu_err_verb_path("mkdir", "cannot create directory", path, -17)
+                return 1
+            }
+        } else {
+            gu_err_verb_path("mkdir", "cannot create directory", path, r)
+            return 1
+        }
+        while pos < eff and i64(pv[pos]) == 47 { pos = pos + 1 }
+    }
+    return 0
+}
+
+fn cmd_mkdir(arg_start: int, argc: int) -> int {
+    let mut parents = false
+    let mut verbose = false
+    let mut mode = 511 // 0777 (subject to process umask)
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: mkdir [OPTION]... DIRECTORY...\nCreate the DIRECTORY(ies), if they do not already exist.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--parents") { parents = true; i = i + 1 }
+        else if str_eq(a, "--verbose") { verbose = true; i = i + 1 }
+        else if str_eq(a, "--mode") {
+            if i + 1 >= argc { gu_err_long_req_arg("mkdir", "--mode"); return 1 }
+            match gu_parse_mode(host_arg_at(i + 1), 511, true) {
+                Ok(m) => {
+                    if m > 511 {
+                        gu_err_msg("mkdir", "modes above 0777 (suid/sgid/sticky) are unsupported by Golda host_mkdir")
+                        return 1
+                    }
+                    mode = m
+                },
+                Err(_) => { gu_err_msg("mkdir", "invalid mode"); return 1 },
+            }
+            i = i + 2
+        } else {
+            let om = gu_long_opt_value(a, "--mode")
+            match om {
+                Some(v) => {
+                    match gu_parse_mode(v, 511, true) {
+                        Ok(m) => {
+                            if m > 511 {
+                                gu_err_msg("mkdir", "modes above 0777 (suid/sgid/sticky) are unsupported by Golda host_mkdir")
+                                return 1
+                            }
+                            mode = m
+                        },
+                        Err(_) => { gu_err_msg("mkdir", "invalid mode"); return 1 },
+                    }
+                    i = i + 1
+                },
+                None => {
+                    if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+                        let an = str_len(a)
+                        let mut j = 1
+                        while j < an {
+                            let c = str_byte_at(a, j)
+                            if c == 112 { parents = true; j = j + 1 }
+                            else if c == 118 { verbose = true; j = j + 1 }
+                            else if c == 109 {
+                                let mut val = ""
+                                if j + 1 < an {
+                                    val = str_slice(a, j + 1, an)
+                                } else {
+                                    if i + 1 >= argc { gu_err_opt_req_arg("mkdir", c); return 1 }
+                                    i = i + 1
+                                    val = host_arg_at(i)
+                                }
+                                match gu_parse_mode(val, 511, true) {
+                                    Ok(m) => {
+                                        if m > 511 {
+                                            gu_err_msg("mkdir", "modes above 0777 (suid/sgid/sticky) are unsupported by Golda host_mkdir")
+                                            return 1
+                                        }
+                                        mode = m
+                                    },
+                                    Err(_) => { gu_err_msg("mkdir", "invalid mode"); return 1 },
+                                }
+                                break
+                            } else { gu_err_invalid_opt("mkdir", c); return 1 }
+                        }
+                        i = i + 1
+                    } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+                        gu_err_unrec_opt("mkdir", a); return 1
+                    } else { break }
+                },
+            }
+        }
+    }
+    if i >= argc { gu_err_msg("mkdir", "missing operand"); return 1 }
+    let mut status = 0
+    while i < argc {
+        if cmd_mkdir_one(host_arg_at(i), parents, mode, verbose) != 0 { status = 1 }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- rmdir ----------
+fn cmd_rmdir_one(path: str, parents: bool, ignore_nonempty: bool, verbose: bool) -> int {
+    let mut pb: [u8; 4096] = [u8(0); 4096]
+    let pv: &mut [u8] = &mut pb
+    let mut plen = gu_str_copy_to(path, pv)
+    if plen <= 0 {
+        gu_err_verb_path("rmdir", "failed to remove", path, -2)
+        return 1
+    }
+    while true {
+        if verbose {
+            let _1 = gu_write_str(1, "rmdir: removing directory, '")
+            let _2 = gu_write_all(1, pv, 0, plen)
+            let _3 = gu_write_str_nl(1, "'")
+        }
+        let r = gu_remove_slice(pv, plen, true)
+        if r < 0 {
+            if ignore_nonempty and (r == -39 or r == -17) { return 0 }
+            gu_err_verb_path("rmdir", "failed to remove", path, r)
+            return 1
+        }
+        if !parents { return 0 }
+        let mut db: [u8; 4096] = [u8(0); 4096]
+        let dv: &mut [u8] = &mut db
+        let dlen = gu_dirname_slice(pv, plen, dv)
+        if dlen == 1 and (i64(dv[0]) == 46 or i64(dv[0]) == 47) { return 0 }
+        for k in 0..dlen { pv[k] = dv[k] }
+        plen = dlen
+    }
+    return 0
+}
+
+fn cmd_rmdir(arg_start: int, argc: int) -> int {
+    let mut parents = false
+    let mut ignore_nonempty = false
+    let mut verbose = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: rmdir [OPTION]... DIRECTORY...\nRemove the DIRECTORY(ies), if they are empty.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--parents") { parents = true; i = i + 1 }
+        else if str_eq(a, "--ignore-fail-on-non-empty") { ignore_nonempty = true; i = i + 1 }
+        else if str_eq(a, "--verbose") { verbose = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 112 { parents = true }
+                else if c == 118 { verbose = true }
+                else { gu_err_invalid_opt("rmdir", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("rmdir", a); return 1
+        } else { break }
+    }
+    if i >= argc { gu_err_msg("rmdir", "missing operand"); return 1 }
+    let mut status = 0
+    while i < argc {
+        if cmd_rmdir_one(host_arg_at(i), parents, ignore_nonempty, verbose) != 0 { status = 1 }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- rm ----------
+fn cmd_rm_slice(path: &[u8], plen: int, recursive: bool, force: bool, remove_dirs: bool, verbose: bool, depth: int) -> int {
+    if depth > 64 {
+        gu_err_path_bytes("rm", path, plen, -40)
+        return 1
+    }
+    let mut st: [u8; 144] = [u8(0); 144]
+    let sr = gu_lstat_slice(path, plen, &mut st)
+    if sr < 0 {
+        if force and sr == -2 { return 0 }
+        gu_err_path_bytes("rm", path, plen, sr)
+        return 1
+    }
+    let kind = gu_stat_kind(gu_le_u32(&st, 24))
+    if kind != GU_FT_DIR {
+        let ur = gu_remove_slice(path, plen, false)
+        if ur < 0 {
+            if force and ur == -2 { return 0 }
+            gu_err_path_bytes("rm", path, plen, ur)
+            return 1
+        }
+        if verbose {
+            let _1 = gu_write_str(1, "removed '")
+            let _2 = gu_write_all(1, path, 0, plen)
+            let _3 = gu_write_str_nl(1, "'")
+        }
+        return 0
+    }
+    if !recursive {
+        if remove_dirs {
+            let rr = gu_remove_slice(path, plen, true)
+            if rr < 0 { gu_err_path_bytes("rm", path, plen, rr); return 1 }
+            if verbose {
+                let _1 = gu_write_str(1, "removed directory '")
+                let _2 = gu_write_all(1, path, 0, plen)
+                let _3 = gu_write_str_nl(1, "'")
+            }
+            return 0
+        }
+        let _1 = gu_write_str(2, "rm: cannot remove '")
+        let _2 = gu_write_all(2, path, 0, plen)
+        let _3 = gu_write_str_nl(2, "': Is a directory")
+        return 1
+    }
+    // Collect child names in packed buffer before recursing (prevents getdents invalidation).
+    let mut status = 0
+    let mut iter_guard = 0
+    while iter_guard < 4096 {
+        iter_guard = iter_guard + 1
+        let dfd = gu_open_dir_slice(path, plen)
+        if dfd < 0 {
+            gu_err_path_bytes("rm", path, plen, dfd)
+            return 1
+        }
+        let mut dbuf: [u8; 32768] = [u8(0); 32768]
+        let dv: &mut [u8] = &mut dbuf
+        let mut names = alloc_buf(512)
+        let mut nbytes = 0
+        let mut ncap_w = 512
+        let mut nents = 0
+        let mut reading = true
+        while reading {
+            let rn = host_read_dir(dfd, dv)
+            if rn < 0 {
+                gu_err_path_bytes("rm", path, plen, rn)
+                status = 1
+                reading = false
+            } else if rn == 0 {
+                reading = false
+            } else {
+                let mut at = 0
+                while at < rn {
+                    match gu_parse_dirent(dv, at, rn) {
+                        Err(_) => { reading = false; break },
+                        Ok(ent) => {
+                            if !gu_is_dot_or_dotdot(dv, ent.name_start, ent.name_end) {
+                                let elen = ent.name_end - ent.name_start
+                                let need_w = div_or(nbytes + elen + 1 + 7, 8, 1)
+                                if need_w > ncap_w {
+                                    names = gu_pbuf_grow(names, need_w)
+                                    ncap_w = buf_len(names)
+                                }
+                                let wv: &mut [int] = slice_from_buf(names, ncap_w)
+                                for k in 0..elen {
+                                    gu_words_set_byte(wv, nbytes + k, i64(dv[ent.name_start + k]))
+                                }
+                                gu_words_set_byte(wv, nbytes + elen, 0)
+                                nbytes = nbytes + elen + 1
+                                nents = nents + 1
+                            }
+                            at = ent.next
+                        },
+                    }
+                }
+            }
+        }
+        let _c = host_close(dfd)
+        if nents == 0 {
+            free_buf(names)
+            break
+        }
+        let wv_ro: &[int] = slice_from_buf(names, buf_len(names))
+        let mut p = 0
+        let mut child_name: [u8; 4096] = [u8(0); 4096]
+        let cnv: &mut [u8] = &mut child_name
+        let mut child_path: [u8; 4096] = [u8(0); 4096]
+        while p < nbytes {
+            let mut cn = 0
+            while p + cn < nbytes and gu_words_get_byte(wv_ro, p + cn) != 0 {
+                if cn < 4096 { cnv[cn] = u8(gu_words_get_byte(wv_ro, p + cn) & 255) }
+                cn = cn + 1
+            }
+            p = p + cn + 1
+            let cplen = gu_path_join(path, plen, cnv, cn, &mut child_path)
+            if cplen > 0 {
+                if cmd_rm_slice(&child_path, cplen, true, force, remove_dirs, verbose, depth + 1) != 0 {
+                    status = 1
+                }
+            }
+        }
+        free_buf(names)
+        if status != 0 { break }
+    }
+    let rr = gu_remove_slice(path, plen, true)
+    if rr < 0 {
+        gu_err_path_bytes("rm", path, plen, rr)
+        return 1
+    }
+    if verbose {
+        let _1 = gu_write_str(1, "removed directory '")
+        let _2 = gu_write_all(1, path, 0, plen)
+        let _3 = gu_write_str_nl(1, "'")
+    }
+    return status
+}
+
+fn cmd_rm(arg_start: int, argc: int) -> int {
+    let mut recursive = false
+    let mut force = false
+    let mut remove_dirs = false
+    let mut verbose = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: rm [OPTION]... [FILE]...\nRemove (unlink) the FILE(s).\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--recursive") { recursive = true; i = i + 1 }
+        else if str_eq(a, "--force") { force = true; i = i + 1 }
+        else if str_eq(a, "--dir") { remove_dirs = true; i = i + 1 }
+        else if str_eq(a, "--verbose") { verbose = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 114 or c == 82 { recursive = true }
+                else if c == 102 { force = true }
+                else if c == 100 { remove_dirs = true }
+                else if c == 118 { verbose = true }
+                else { gu_err_invalid_opt("rm", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("rm", a); return 1
+        } else { break }
+    }
+    if i >= argc {
+        if force { return 0 }
+        gu_err_msg("rm", "missing operand")
+        return 1
+    }
+    let mut status = 0
+    let mut pb: [u8; 4096] = [u8(0); 4096]
+    let pv: &mut [u8] = &mut pb
+    while i < argc {
+        let p = host_arg_at(i)
+        let plen = gu_str_copy_to(p, pv)
+        if plen > 0 {
+            if cmd_rm_slice(pv, plen, recursive, force, remove_dirs, verbose, 0) != 0 { status = 1 }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- ln ----------
+fn cmd_ln_one(target: &[u8], tlen: int, linkp: &[u8], llen: int, symbolic: bool, force: bool, verbose: bool) -> int {
+    let mut st_dst: [u8; 144] = [u8(0); 144]
+    let dst_exists = gu_lstat_slice(linkp, llen, &mut st_dst) == 0
+    if dst_exists {
+        if !force {
+            gu_err_path_bytes("ln", linkp, llen, -17)
+            return 1
+        }
+        if !symbolic {
+            let mut st_src: [u8; 144] = [u8(0); 144]
+            if gu_lstat_slice(target, tlen, &mut st_src) == 0 {
+                let ss = gu_stat_decode(&st_src)
+                let sd = gu_stat_decode(&st_dst)
+                if ss.dev == sd.dev and ss.ino == sd.ino {
+                    let _1 = gu_write_str(2, "ln: '")
+                    let _2 = gu_write_all(2, target, 0, tlen)
+                    let _3 = gu_write_str(2, "' and '")
+                    let _4 = gu_write_all(2, linkp, 0, llen)
+                    let _5 = gu_write_str_nl(2, "' are the same file")
+                    return 1
+                }
+            }
+        }
+        let ur = gu_remove_slice(linkp, llen, false)
+        if ur < 0 {
+            gu_err_path_bytes("ln", linkp, llen, ur)
+            return 1
+        }
+    }
+    let r = if symbolic {
+        gu_symlink_slice(target, tlen, linkp, llen)
+    } else {
+        gu_link_slice(target, tlen, linkp, llen, false)
+    }
+    if r < 0 {
+        gu_err_path_bytes("ln", linkp, llen, r)
+        return 1
+    }
+    if verbose {
+        let _1 = gu_write_str(1, "'")
+        let _2 = gu_write_all(1, linkp, 0, llen)
+        let _3 = gu_write_str(1, if symbolic { "' -> '" } else { "' => '" })
+        let _4 = gu_write_all(1, target, 0, tlen)
+        let _5 = gu_write_str_nl(1, "'")
+    }
+    return 0
+}
+
+fn cmd_ln(arg_start: int, argc: int) -> int {
+    let mut symbolic = false
+    let mut force = false
+    let mut no_deref = false
+    let mut verbose = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: ln [OPTION]... TARGET LINK_NAME\n  or:  ln [OPTION]... TARGET... DIRECTORY\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--symbolic") { symbolic = true; i = i + 1 }
+        else if str_eq(a, "--force") { force = true; i = i + 1 }
+        else if str_eq(a, "--no-dereference") { no_deref = true; i = i + 1 }
+        else if str_eq(a, "--verbose") { verbose = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 115 { symbolic = true }
+                else if c == 102 { force = true }
+                else if c == 110 { no_deref = true }
+                else if c == 118 { verbose = true }
+                else { gu_err_invalid_opt("ln", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("ln", a); return 1
+        } else { break }
+    }
+    let rem = argc - i
+    if rem == 0 { gu_err_msg("ln", "missing file operand"); return 1 }
+    let mut tb: [u8; 4096] = [u8(0); 4096]
+    let mut lb: [u8; 4096] = [u8(0); 4096]
+    let mut bb: [u8; 4096] = [u8(0); 4096]
+    let mut db: [u8; 4096] = [u8(0); 4096]
+    let mut st: [u8; 144] = [u8(0); 144]
+    if rem == 1 {
+        let t = host_arg_at(i)
+        let tlen = gu_str_copy_to(t, &mut tb)
+        let blen = gu_basename_slice(&tb, tlen, &mut bb)
+        return cmd_ln_one(&tb, tlen, &bb, blen, symbolic, force, verbose)
+    }
+    let dst = host_arg_at(argc - 1)
+    let dlen = gu_str_copy_to(dst, &mut db)
+    let is_dst_dir = if no_deref {
+        gu_lstat_slice(&db, dlen, &mut st) == 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+    } else {
+        gu_stat_follow_slice(&db, dlen, &mut st) == 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+    }
+    if rem == 2 and !is_dst_dir {
+        let tlen = gu_str_copy_to(host_arg_at(i), &mut tb)
+        return cmd_ln_one(&tb, tlen, &db, dlen, symbolic, force, verbose)
+    }
+    if !is_dst_dir {
+        gu_err_path("ln", dst, -20)
+        return 1
+    }
+    let mut status = 0
+    for k in i..(argc - 1) {
+        let tlen = gu_str_copy_to(host_arg_at(k), &mut tb)
+        let blen = gu_basename_slice(&tb, tlen, &mut bb)
+        let jlen = gu_path_join(&db, dlen, &bb, blen, &mut lb)
+        if jlen < 0 or cmd_ln_one(&tb, tlen, &lb, jlen, symbolic, force, verbose) != 0 {
+            status = 1
+        }
+    }
+    return status
+}
+
+// ---------- chmod ----------
+fn cmd_chmod_slice(path: &[u8], plen: int, mode_spec: str, recursive: bool, verbose: bool, depth: int) -> int {
+    if depth > 64 { gu_err_path_bytes("chmod", path, plen, -40); return 1 }
+    let mut st: [u8; 144] = [u8(0); 144]
+    let sr = gu_lstat_slice(path, plen, &mut st)
+    if sr < 0 { gu_err_path_bytes("chmod", path, plen, sr); return 1 }
+    let raw_mode = gu_le_u32(&st, 24)
+    let kind = gu_stat_kind(raw_mode)
+    if kind == GU_FT_LNK {
+        if !recursive {
+            let sr2 = gu_stat_follow_slice(path, plen, &mut st)
+            if sr2 < 0 { gu_err_path_bytes("chmod", path, plen, sr2); return 1 }
+        } else {
+            return 0
+        }
+    }
+    let cur_mode = gu_le_u32(&st, 24) & 4095
+    let is_dir = gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+    let mut new_mode = 0
+    match gu_parse_mode(mode_spec, cur_mode, is_dir) {
+        Ok(m) => { new_mode = m },
+        Err(_) => { gu_err_msg("chmod", "invalid mode"); return 1 },
+    }
+    if new_mode > 511 {
+        gu_err_msg("chmod", "modes above 0777 (suid/sgid/sticky) are unsupported by Golda host_chmod")
+        return 1
+    }
+    let cr = gu_chmod_slice(path, plen, new_mode)
+    if cr < 0 { gu_err_path_bytes("chmod", path, plen, cr); return 1 }
+    if verbose {
+        let _1 = gu_write_str(1, "mode of '")
+        let _2 = gu_write_all(1, path, 0, plen)
+        let _3 = gu_write_str(1, "' changed to 0")
+        let _4 = gu_write_u64_base(1, new_mode, 8)
+        let _5 = gu_write_byte(1, 10)
+    }
+    if !recursive or !is_dir { return 0 }
+    let dfd = gu_open_dir_slice(path, plen)
+    if dfd < 0 { gu_err_path_bytes("chmod", path, plen, dfd); return 1 }
+    let mut dbuf: [u8; 32768] = [u8(0); 32768]
+    let dv: &mut [u8] = &mut dbuf
+    let mut names = alloc_buf(512)
+    let mut nbytes = 0
+    let mut ncap_w = 512
+    let mut status = 0
+    let mut reading = true
+    while reading {
+        let rn = host_read_dir(dfd, dv)
+        if rn <= 0 { reading = false }
+        else {
+            let mut at = 0
+            while at < rn {
+                match gu_parse_dirent(dv, at, rn) {
+                    Err(_) => { reading = false; break },
+                    Ok(ent) => {
+                        if !gu_is_dot_or_dotdot(dv, ent.name_start, ent.name_end) {
+                            let elen = ent.name_end - ent.name_start
+                            let need_w = div_or(nbytes + elen + 1 + 7, 8, 1)
+                            if need_w > ncap_w {
+                                names = gu_pbuf_grow(names, need_w)
+                                ncap_w = buf_len(names)
+                            }
+                            let wv: &mut [int] = slice_from_buf(names, ncap_w)
+                            for k in 0..elen {
+                                gu_words_set_byte(wv, nbytes + k, i64(dv[ent.name_start + k]))
+                            }
+                            gu_words_set_byte(wv, nbytes + elen, 0)
+                            nbytes = nbytes + elen + 1
+                        }
+                        at = ent.next
+                    },
+                }
+            }
+        }
+    }
+    let _c = host_close(dfd)
+    let wv_ro: &[int] = slice_from_buf(names, buf_len(names))
+    let mut p = 0
+    let mut cn_buf: [u8; 4096] = [u8(0); 4096]
+    let cnv: &mut [u8] = &mut cn_buf
+    let mut cp_buf: [u8; 4096] = [u8(0); 4096]
+    while p < nbytes {
+        let mut cn = 0
+        while p + cn < nbytes and gu_words_get_byte(wv_ro, p + cn) != 0 {
+            if cn < 4096 { cnv[cn] = u8(gu_words_get_byte(wv_ro, p + cn) & 255) }
+            cn = cn + 1
+        }
+        p = p + cn + 1
+        let cplen = gu_path_join(path, plen, cnv, cn, &mut cp_buf)
+        if cplen > 0 {
+            if cmd_chmod_slice(&cp_buf, cplen, mode_spec, true, verbose, depth + 1) != 0 { status = 1 }
+        }
+    }
+    free_buf(names)
+    return status
+}
+
+fn cmd_chmod(arg_start: int, argc: int) -> int {
+    let mut recursive = false
+    let mut verbose = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: chmod [OPTION]... MODE[,MODE]... FILE...\nChange the mode of each FILE to MODE (0000..0777).\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--recursive") { recursive = true; i = i + 1 }
+        else if str_eq(a, "--verbose") { verbose = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            // Stop if argument looks like negative symbolic mode e.g. chmod -x file
+            let mut is_flag = true
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c != 82 and c != 118 and c != 102 and c != 99 {
+                    is_flag = false
+                    break
+                }
+            }
+            if !is_flag { break }
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 82 { recursive = true }
+                else if c == 118 { verbose = true }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("chmod", a); return 1
+        } else { break }
+    }
+    if argc - i < 2 { gu_err_msg("chmod", "missing operand"); return 1 }
+    let mode_spec = host_arg_at(i)
+    i = i + 1
+    let mut status = 0
+    let mut pb: [u8; 4096] = [u8(0); 4096]
+    while i < argc {
+        let plen = gu_str_copy_to(host_arg_at(i), &mut pb)
+        if plen > 0 {
+            if cmd_chmod_slice(&pb, plen, mode_spec, recursive, verbose, 0) != 0 { status = 1 }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- truncate ----------
+fn cmd_truncate(arg_start: int, argc: int) -> int {
+    let mut no_create = false
+    let mut size_spec = ""
+    let mut have_size = false
+    let mut ref_file = ""
+    let mut have_ref = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: truncate OPTION... FILE...\nShrink or extend the size of each FILE to the specified size.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--no-create") { no_create = true; i = i + 1 }
+        else if str_eq(a, "--size") or str_eq(a, "--reference") {
+            if i + 1 >= argc { gu_err_long_req_arg("truncate", a); return 1 }
+            if str_eq(a, "--size") { size_spec = host_arg_at(i + 1); have_size = true }
+            else { ref_file = host_arg_at(i + 1); have_ref = true }
+            i = i + 2
+        } else {
+            let mut handled = false
+            match gu_long_opt_value(a, "--size") {
+                Some(v) => { size_spec = v; have_size = true; i = i + 1; handled = true }, None => {},
+            }
+            if !handled { match gu_long_opt_value(a, "--reference") {
+                Some(v) => { ref_file = v; have_ref = true; i = i + 1; handled = true }, None => {},
+            }}
+            if handled { continue }
+            if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+                let an = str_len(a)
+                let mut j = 1
+                while j < an {
+                    let c = str_byte_at(a, j)
+                    if c == 99 { no_create = true; j = j + 1 }
+                    else if c == 115 or c == 114 {
+                        let mut val = ""
+                        if j + 1 < an {
+                            val = str_slice(a, j + 1, an)
+                        } else {
+                            if i + 1 >= argc { gu_err_opt_req_arg("truncate", c); return 1 }
+                            i = i + 1
+                            val = host_arg_at(i)
+                        }
+                        if c == 115 { size_spec = val; have_size = true }
+                        else { ref_file = val; have_ref = true }
+                        break
+                    } else { gu_err_invalid_opt("truncate", c); return 1 }
+                }
+                i = i + 1
+            } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+                gu_err_unrec_opt("truncate", a); return 1
+            } else { break }
+        }
+    }
+    if !have_size and !have_ref { gu_err_msg("truncate", "you must specify either '--size' or '--reference'"); return 1 }
+    if i >= argc { gu_err_msg("truncate", "missing file operand"); return 1 }
+    let mut base_size = 0
+    if have_ref {
+        let mut rst: [u8; 144] = [u8(0); 144]
+        let rr = gu_stat_follow_str(ref_file, &mut rst)
+        if rr < 0 { gu_err_path("truncate", ref_file, rr); return 1 }
+        base_size = gu_le_i64(&rst, 48)
+    }
+    let mut op = 0 // 0=set, 1=+, 2=-, 3=< (at most), 4=> (at least), 5=/ (round down), 6=% (round up)
+    let mut delta = base_size
+    if have_size {
+        let sn = str_len(size_spec)
+        if sn == 0 { gu_err_msg("truncate", "invalid number"); return 1 }
+        let fc = str_byte_at(size_spec, 0)
+        let mut num_s = size_spec
+        if fc == 43 { op = 1; num_s = str_slice(size_spec, 1, sn) }
+        else if fc == 45 { op = 2; num_s = str_slice(size_spec, 1, sn) }
+        else if fc == 60 { op = 3; num_s = str_slice(size_spec, 1, sn) }
+        else if fc == 62 { op = 4; num_s = str_slice(size_spec, 1, sn) }
+        else if fc == 47 { op = 5; num_s = str_slice(size_spec, 1, sn) }
+        else if fc == 37 { op = 6; num_s = str_slice(size_spec, 1, sn) }
+        let parsed = gu_parse_size(num_s)
+        if !parsed.ok or parsed.value < 0 { gu_err_msg("truncate", "invalid number"); return 1 }
+        if (op == 5 or op == 6) and parsed.value == 0 { gu_err_msg("truncate", "division by zero"); return 1 }
+        delta = parsed.value
+    }
+    let mut status = 0
+    while i < argc {
+        let p = host_arg_at(i)
+        let mut st: [u8; 144] = [u8(0); 144]
+        let sr = gu_stat_follow_str(p, &mut st)
+        if sr < 0 and no_create and sr == -2 {
+            i = i + 1
+            continue
+        }
+        if sr < 0 and sr != -2 {
+            gu_err_path("truncate", p, sr)
+            status = 1
+            i = i + 1
+            continue
+        }
+        let tfd = host_open(p, 3)
+        if tfd < 0 {
+            gu_err_path("truncate", p, tfd)
+            status = 1
+            i = i + 1
+            continue
+        }
+        let cur_sz = if sr == 0 { gu_le_i64(&st, 48) } else { 0 }
+        let mut target = delta
+        if have_size {
+            if op == 1 { target = cur_sz + delta }
+            else if op == 2 { target = cur_sz - delta; if target < 0 { target = 0 } }
+            else if op == 3 { target = if cur_sz > delta { delta } else { cur_sz } }
+            else if op == 4 { target = if cur_sz < delta { delta } else { cur_sz } }
+            else if op == 5 { target = div_or(cur_sz, delta, 0) * delta }
+            else if op == 6 {
+                let rem = mod_or(cur_sz, delta, 0)
+                target = if rem == 0 { cur_sz } else { cur_sz + (delta - rem) }
+            }
+        }
+        let tr = host_truncate(tfd, target)
+        if tr < 0 { gu_err_path("truncate", p, tr); status = 1 }
+        let _c = host_close(tfd)
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- cp ----------
+fn cmd_cp_file(src: &[u8], slen: int, dst: &[u8], dlen: int, force: bool, no_clobber: bool, preserve: bool, verbose: bool) -> int {
+    let mut st_src: [u8; 144] = [u8(0); 144]
+    let mut st_dst: [u8; 144] = [u8(0); 144]
+    let sr = gu_stat_follow_slice(src, slen, &mut st_src)
+    if sr < 0 { gu_err_path_bytes("cp", src, slen, sr); return 1 }
+    let src_mode = gu_le_u32(&st_src, 24) & 511
+    let dst_exists = gu_lstat_slice(dst, dlen, &mut st_dst) == 0
+    if dst_exists {
+        if no_clobber { return 0 }
+        let ss = gu_stat_decode(&st_src)
+        let sd = gu_stat_decode(&st_dst)
+        if ss.dev == sd.dev and ss.ino == sd.ino {
+            let _1 = gu_write_str(2, "cp: '")
+            let _2 = gu_write_all(2, src, 0, slen)
+            let _3 = gu_write_str(2, "' and '")
+            let _4 = gu_write_all(2, dst, 0, dlen)
+            let _5 = gu_write_str_nl(2, "' are the same file")
+            return 1
+        }
+    }
+    let sfd = gu_open_slice(src, slen, 0)
+    if sfd < 0 { gu_err_path_bytes("cp", src, slen, sfd); return 1 }
+    let mut dfd = gu_open_slice(dst, dlen, 1)
+    if dfd < 0 and force {
+        let _u = gu_remove_slice(dst, dlen, false)
+        dfd = gu_open_slice(dst, dlen, 1)
+    }
+    if dfd < 0 {
+        let _c = host_close(sfd)
+        gu_err_path_bytes("cp", dst, dlen, dfd)
+        return 1
+    }
+    let mut buf: [u8; 16384] = [u8(0); 16384]
+    let bv: &mut [u8] = &mut buf
+    let mut status = 0
+    let mut running = true
+    while running {
+        let n = host_read(sfd, bv, 0, 16384)
+        if n < 0 { gu_err_path_bytes("cp", src, slen, n); status = 1; running = false }
+        else if n == 0 { running = false }
+        else {
+            let wr = gu_write_all(dfd, bv, 0, n)
+            if wr < 0 { gu_err_path_bytes("cp", dst, dlen, wr); status = 1; running = false }
+        }
+    }
+    let _c1 = host_close(sfd)
+    if host_close(dfd) < 0 { status = 1 }
+    if status == 0 and preserve {
+        let _cm = gu_chmod_slice(dst, dlen, src_mode)
+    }
+    if status == 0 and verbose {
+        let _1 = gu_write_str(1, "'")
+        let _2 = gu_write_all(1, src, 0, slen)
+        let _3 = gu_write_str(1, "' -> '")
+        let _4 = gu_write_all(1, dst, 0, dlen)
+        let _5 = gu_write_str_nl(1, "'")
+    }
+    return status
+}
+
+fn cmd_cp_entry(src: &[u8], slen: int, dst: &[u8], dlen: int, recursive: bool, force: bool, no_clobber: bool, no_deref: bool, preserve: bool, verbose: bool, depth: int) -> int {
+    if depth > 64 { gu_err_path_bytes("cp", src, slen, -40); return 1 }
+    let mut st: [u8; 144] = [u8(0); 144]
+    let sr = if no_deref { gu_lstat_slice(src, slen, &mut st) } else { gu_stat_follow_slice(src, slen, &mut st) }
+    if sr < 0 { gu_err_path_bytes("cp", src, slen, sr); return 1 }
+    let kind = gu_stat_kind(gu_le_u32(&st, 24))
+    if kind == GU_FT_LNK and no_deref {
+        let mut ltarget: [u8; 4096] = [u8(0); 4096]
+        let lt = gu_readlink_slice(src, slen, &mut ltarget)
+        if lt < 0 { gu_err_path_bytes("cp", src, slen, lt); return 1 }
+        let mut dst_st: [u8; 144] = [u8(0); 144]
+        if gu_lstat_slice(dst, dlen, &mut dst_st) == 0 {
+            if no_clobber { return 0 }
+            let _u = gu_remove_slice(dst, dlen, false)
+        }
+        let sr2 = gu_symlink_slice(&ltarget, lt, dst, dlen)
+        if sr2 < 0 { gu_err_path_bytes("cp", dst, dlen, sr2); return 1 }
+        if verbose {
+            let _1 = gu_write_str(1, "'")
+            let _2 = gu_write_all(1, src, 0, slen)
+            let _3 = gu_write_str(1, "' -> '")
+            let _4 = gu_write_all(1, dst, 0, dlen)
+            let _5 = gu_write_str_nl(1, "'")
+        }
+        return 0
+    }
+    if kind != GU_FT_DIR {
+        return cmd_cp_file(src, slen, dst, dlen, force, no_clobber, preserve, verbose)
+    }
+    if !recursive {
+        let _1 = gu_write_str(2, "cp: -r not specified; omitting directory '")
+        let _2 = gu_write_all(2, src, 0, slen)
+        let _3 = gu_write_str_nl(2, "'")
+        return 1
+    }
+    let dir_mode = gu_le_u32(&st, 24) & 511
+    let mut dst_st: [u8; 144] = [u8(0); 144]
+    if gu_lstat_slice(dst, dlen, &mut dst_st) < 0 {
+        let mr = gu_mkdir_slice(dst, dlen, if preserve { dir_mode } else { 511 })
+        if mr < 0 { gu_err_path_bytes("cp", dst, dlen, mr); return 1 }
+        if verbose {
+            let _1 = gu_write_str(1, "'")
+            let _2 = gu_write_all(1, src, 0, slen)
+            let _3 = gu_write_str(1, "' -> '")
+            let _4 = gu_write_all(1, dst, 0, dlen)
+            let _5 = gu_write_str_nl(1, "'")
+        }
+    } else if gu_stat_kind(gu_le_u32(&dst_st, 24)) != GU_FT_DIR {
+        gu_err_path_bytes("cp", dst, dlen, -20)
+        return 1
+    }
+    let dfd = gu_open_dir_slice(src, slen)
+    if dfd < 0 { gu_err_path_bytes("cp", src, slen, dfd); return 1 }
+    let mut dbuf: [u8; 32768] = [u8(0); 32768]
+    let dv: &mut [u8] = &mut dbuf
+    let mut names = alloc_buf(512)
+    let mut nbytes = 0
+    let mut ncap_w = 512
+    let mut status = 0
+    let mut reading = true
+    while reading {
+        let rn = host_read_dir(dfd, dv)
+        if rn <= 0 { reading = false }
+        else {
+            let mut at = 0
+            while at < rn {
+                match gu_parse_dirent(dv, at, rn) {
+                    Err(_) => { reading = false; break },
+                    Ok(ent) => {
+                        if !gu_is_dot_or_dotdot(dv, ent.name_start, ent.name_end) {
+                            let elen = ent.name_end - ent.name_start
+                            let need_w = div_or(nbytes + elen + 1 + 7, 8, 1)
+                            if need_w > ncap_w {
+                                names = gu_pbuf_grow(names, need_w)
+                                ncap_w = buf_len(names)
+                            }
+                            let wv: &mut [int] = slice_from_buf(names, ncap_w)
+                            for k in 0..elen {
+                                gu_words_set_byte(wv, nbytes + k, i64(dv[ent.name_start + k]))
+                            }
+                            gu_words_set_byte(wv, nbytes + elen, 0)
+                            nbytes = nbytes + elen + 1
+                        }
+                        at = ent.next
+                    },
+                }
+            }
+        }
+    }
+    let _c = host_close(dfd)
+    let wv_ro: &[int] = slice_from_buf(names, buf_len(names))
+    let mut p = 0
+    let mut cn_buf: [u8; 4096] = [u8(0); 4096]
+    let cnv: &mut [u8] = &mut cn_buf
+    let mut sp_buf: [u8; 4096] = [u8(0); 4096]
+    let mut dp_buf: [u8; 4096] = [u8(0); 4096]
+    while p < nbytes {
+        let mut cn = 0
+        while p + cn < nbytes and gu_words_get_byte(wv_ro, p + cn) != 0 {
+            if cn < 4096 { cnv[cn] = u8(gu_words_get_byte(wv_ro, p + cn) & 255) }
+            cn = cn + 1
+        }
+        p = p + cn + 1
+        let splen = gu_path_join(src, slen, cnv, cn, &mut sp_buf)
+        let dplen = gu_path_join(dst, dlen, cnv, cn, &mut dp_buf)
+        if splen > 0 and dplen > 0 {
+            if cmd_cp_entry(&sp_buf, splen, &dp_buf, dplen, true, force, no_clobber, no_deref, preserve, verbose, depth + 1) != 0 {
+                status = 1
+            }
+        }
+    }
+    free_buf(names)
+    return status
+}
+
+fn cmd_cp(arg_start: int, argc: int) -> int {
+    let mut recursive = false
+    let mut force = false
+    let mut no_clobber = false
+    let mut no_deref = false
+    let mut preserve = false
+    let mut verbose = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: cp [OPTION]... SOURCE DEST\n  or:  cp [OPTION]... SOURCE... DIRECTORY\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--recursive") { recursive = true; i = i + 1 }
+        else if str_eq(a, "--archive") { recursive = true; no_deref = true; preserve = true; i = i + 1 }
+        else if str_eq(a, "--force") { force = true; i = i + 1 }
+        else if str_eq(a, "--no-clobber") { no_clobber = true; i = i + 1 }
+        else if str_eq(a, "--no-dereference") { no_deref = true; i = i + 1 }
+        else if str_eq(a, "--preserve") { preserve = true; i = i + 1 }
+        else if str_eq(a, "--verbose") { verbose = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 114 or c == 82 { recursive = true }
+                else if c == 97 { recursive = true; no_deref = true; preserve = true }
+                else if c == 102 { force = true }
+                else if c == 110 { no_clobber = true }
+                else if c == 80 or c == 100 { no_deref = true }
+                else if c == 112 { preserve = true }
+                else if c == 118 { verbose = true }
+                else { gu_err_invalid_opt("cp", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("cp", a); return 1
+        } else { break }
+    }
+    let rem = argc - i
+    if rem < 2 { gu_err_msg("cp", "missing file operand"); return 1 }
+    let dst = host_arg_at(argc - 1)
+    let mut db: [u8; 4096] = [u8(0); 4096]
+    let mut sb: [u8; 4096] = [u8(0); 4096]
+    let mut bb: [u8; 4096] = [u8(0); 4096]
+    let mut jb: [u8; 4096] = [u8(0); 4096]
+    let mut st: [u8; 144] = [u8(0); 144]
+    let dlen = gu_str_copy_to(dst, &mut db)
+    let is_dst_dir = gu_stat_follow_slice(&db, dlen, &mut st) == 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+    if rem == 2 and !is_dst_dir {
+        let slen = gu_str_copy_to(host_arg_at(i), &mut sb)
+        return cmd_cp_entry(&sb, slen, &db, dlen, recursive, force, no_clobber, no_deref, preserve, verbose, 0)
+    }
+    if !is_dst_dir { gu_err_path("cp", dst, -20); return 1 }
+    let mut status = 0
+    for k in i..(argc - 1) {
+        let slen = gu_str_copy_to(host_arg_at(k), &mut sb)
+        let blen = gu_basename_slice(&sb, slen, &mut bb)
+        let jlen = gu_path_join(&db, dlen, &bb, blen, &mut jb)
+        if jlen < 0 or cmd_cp_entry(&sb, slen, &jb, jlen, recursive, force, no_clobber, no_deref, preserve, verbose, 0) != 0 {
+            status = 1
+        }
+    }
+    return status
+}
+
+// ---------- mv ----------
+fn cmd_mv_one(src: &[u8], slen: int, dst: &[u8], dlen: int, no_clobber: bool, verbose: bool) -> int {
+    let mut dst_st: [u8; 144] = [u8(0); 144]
+    if no_clobber and gu_lstat_slice(dst, dlen, &mut dst_st) == 0 {
+        return 0
+    }
+    let rr = gu_rename_slice(src, slen, dst, dlen)
+    if rr == 0 {
+        if verbose {
+            let _1 = gu_write_str(1, "renamed '")
+            let _2 = gu_write_all(1, src, 0, slen)
+            let _3 = gu_write_str(1, "' -> '")
+            let _4 = gu_write_all(1, dst, 0, dlen)
+            let _5 = gu_write_str_nl(1, "'")
+        }
+        return 0
+    }
+    if rr == -18 {
+        // EXDEV cross-device fallback: copy preserving symlinks/mode, then remove source
+        if cmd_cp_entry(src, slen, dst, dlen, true, true, false, true, true, false, 0) != 0 {
+            return 1
+        }
+        if cmd_rm_slice(src, slen, true, false, false, false, 0) != 0 {
+            return 1
+        }
+        if verbose {
+            let _1 = gu_write_str(1, "renamed '")
+            let _2 = gu_write_all(1, src, 0, slen)
+            let _3 = gu_write_str(1, "' -> '")
+            let _4 = gu_write_all(1, dst, 0, dlen)
+            let _5 = gu_write_str_nl(1, "'")
+        }
+        return 0
+    }
+    gu_err_path_bytes("mv", src, slen, rr)
+    return 1
+}
+
+fn cmd_mv(arg_start: int, argc: int) -> int {
+    let mut no_clobber = false
+    let mut verbose = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: mv [OPTION]... SOURCE DEST\n  or:  mv [OPTION]... SOURCE... DIRECTORY\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--force") { no_clobber = false; i = i + 1 }
+        else if str_eq(a, "--no-clobber") { no_clobber = true; i = i + 1 }
+        else if str_eq(a, "--verbose") { verbose = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 102 { no_clobber = false }
+                else if c == 110 { no_clobber = true }
+                else if c == 118 { verbose = true }
+                else { gu_err_invalid_opt("mv", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("mv", a); return 1
+        } else { break }
+    }
+    let rem = argc - i
+    if rem < 2 { gu_err_msg("mv", "missing file operand"); return 1 }
+    let dst = host_arg_at(argc - 1)
+    let mut db: [u8; 4096] = [u8(0); 4096]
+    let mut sb: [u8; 4096] = [u8(0); 4096]
+    let mut bb: [u8; 4096] = [u8(0); 4096]
+    let mut jb: [u8; 4096] = [u8(0); 4096]
+    let mut st: [u8; 144] = [u8(0); 144]
+    let dlen = gu_str_copy_to(dst, &mut db)
+    let is_dst_dir = gu_stat_follow_slice(&db, dlen, &mut st) == 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+    if rem == 2 and !is_dst_dir {
+        let slen = gu_str_copy_to(host_arg_at(i), &mut sb)
+        return cmd_mv_one(&sb, slen, &db, dlen, no_clobber, verbose)
+    }
+    if !is_dst_dir { gu_err_path("mv", dst, -20); return 1 }
+    let mut status = 0
+    for k in i..(argc - 1) {
+        let slen = gu_str_copy_to(host_arg_at(k), &mut sb)
+        let blen = gu_basename_slice(&sb, slen, &mut bb)
+        let jlen = gu_path_join(&db, dlen, &bb, blen, &mut jb)
+        if jlen < 0 or cmd_mv_one(&sb, slen, &jb, jlen, no_clobber, verbose) != 0 {
+            status = 1
+        }
+    }
+    return status
+}

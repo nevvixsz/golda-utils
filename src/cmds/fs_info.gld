@@ -1,0 +1,876 @@
+// Commands: readlink, ls, stat, id, whoami
+
+// ---------- readlink ----------
+fn cmd_readlink_canon(path: str, require_all: bool, out: &mut [u8]) -> int {
+    let mut work: [u8; 4096] = [u8(0); 4096]
+    let mut wlen = 0
+    if str_len(path) > 0 and str_byte_at(path, 0) == 47 {
+        wlen = gu_str_copy_to(path, &mut work)
+    } else {
+        let mut cwd: [u8; 4096] = [u8(0); 4096]
+        let cn = host_getcwd(&mut cwd)
+        if cn < 0 { return cn }
+        let clen = cn - 1
+        let mut pb: [u8; 4096] = [u8(0); 4096]
+        let plen = gu_str_copy_to(path, &mut pb)
+        wlen = gu_path_join(&cwd, clen, &pb, plen, &mut work)
+        if wlen < 0 { return wlen }
+    }
+    let mut res: [u8; 4096] = [u8(0); 4096]
+    let wv: &mut [u8] = &mut work
+    let rv: &mut [u8] = &mut res
+    let mut rlen = 1
+    rv[0] = u8(47)
+    let mut hops = 0
+    let mut pos = 0
+    let mut st: [u8; 144] = [u8(0); 144]
+    let mut lbuf: [u8; 4096] = [u8(0); 4096]
+    let lbv: &mut [u8] = &mut lbuf
+    while pos < wlen {
+        while pos < wlen and i64(wv[pos]) == 47 { pos = pos + 1 }
+        if pos >= wlen { break }
+        let cstart = pos
+        while pos < wlen and i64(wv[pos]) != 47 { pos = pos + 1 }
+        let clen = pos - cstart
+        if clen == 1 and i64(wv[cstart]) == 46 { continue }
+        if clen == 2 and i64(wv[cstart]) == 46 and i64(wv[cstart + 1]) == 46 {
+            while rlen > 1 and i64(rv[rlen - 1]) != 47 { rlen = rlen - 1 }
+            if rlen > 1 { rlen = rlen - 1 }
+            continue
+        }
+        if rlen > 1 and rlen < 4096 { rv[rlen] = u8(47); rlen = rlen + 1 }
+        for k in 0..clen {
+            if rlen < 4096 { rv[rlen] = wv[cstart + k]; rlen = rlen + 1 }
+        }
+        let has_more = pos < wlen
+        let sr = gu_lstat_slice(rv, rlen, &mut st)
+        if sr < 0 {
+            if require_all { return sr }
+            if has_more {
+                // Append remaining segments verbatim (readlink -m behavior)
+                while pos < wlen {
+                    while pos < wlen and i64(wv[pos]) == 47 { pos = pos + 1 }
+                    if pos >= wlen { break }
+                    let s2 = pos
+                    while pos < wlen and i64(wv[pos]) != 47 { pos = pos + 1 }
+                    let l2 = pos - s2
+                    if l2 == 1 and i64(wv[s2]) == 46 { continue }
+                    if l2 == 2 and i64(wv[s2]) == 46 and i64(wv[s2 + 1]) == 46 {
+                        while rlen > 1 and i64(rv[rlen - 1]) != 47 { rlen = rlen - 1 }
+                        if rlen > 1 { rlen = rlen - 1 }
+                        continue
+                    }
+                    if rlen > 1 and rlen < 4096 { rv[rlen] = u8(47); rlen = rlen + 1 }
+                    for k in 0..l2 {
+                        if rlen < 4096 { rv[rlen] = wv[s2 + k]; rlen = rlen + 1 }
+                    }
+                }
+                break
+            }
+        } else if gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_LNK {
+            hops = hops + 1
+            if hops > 40 { return -40 }
+            let lt = gu_readlink_slice(rv, rlen, lbv)
+            if lt < 0 { return lt }
+            let mut next_w: [u8; 4096] = [u8(0); 4096]
+            let nwv: &mut [u8] = &mut next_w
+            let mut nlen = 0
+            if lt > 0 and i64(lbv[0]) == 47 {
+                for k in 0..lt { if nlen < 4096 { nwv[nlen] = lbv[k]; nlen = nlen + 1 } }
+            } else {
+                // Pop symlink component from res
+                while rlen > 1 and i64(rv[rlen - 1]) != 47 { rlen = rlen - 1 }
+                if rlen > 1 { rlen = rlen - 1 }
+                for k in 0..rlen { if nlen < 4096 { nwv[nlen] = rv[k]; nlen = nlen + 1 } }
+                if nlen > 1 and nlen < 4096 { nwv[nlen] = u8(47); nlen = nlen + 1 }
+                for k in 0..lt { if nlen < 4096 { nwv[nlen] = lbv[k]; nlen = nlen + 1 } }
+            }
+            if pos < wlen {
+                if nlen < 4096 { nwv[nlen] = u8(47); nlen = nlen + 1 }
+                for k in pos..wlen { if nlen < 4096 { nwv[nlen] = wv[k]; nlen = nlen + 1 } }
+            }
+            rv[0] = u8(47)
+            rlen = 1
+            for k in 0..nlen { wv[k] = nwv[k] }
+            wlen = nlen
+            pos = 0
+        }
+    }
+    let mut n = rlen
+    if n > len(out) { n = len(out) }
+    for k in 0..n { out[k] = rv[k] }
+    return n
+}
+
+fn cmd_readlink(arg_start: int, argc: int) -> int {
+    let mut mode = 0 // 0=raw, 1=-f, 2=-e, 3=-m
+    let mut no_nl = false
+    let mut zero = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: readlink [OPTION]... FILE...\nPrint value of a symbolic link or canonical file name.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--canonicalize") { mode = 1; i = i + 1 }
+        else if str_eq(a, "--canonicalize-existing") { mode = 2; i = i + 1 }
+        else if str_eq(a, "--canonicalize-missing") { mode = 3; i = i + 1 }
+        else if str_eq(a, "--no-newline") { no_nl = true; i = i + 1 }
+        else if str_eq(a, "--zero") { zero = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 102 { mode = 1 }
+                else if c == 101 { mode = 2 }
+                else if c == 109 { mode = 3 }
+                else if c == 110 { no_nl = true }
+                else if c == 122 { zero = true }
+                else if c == 113 or c == 115 or c == 118 { }
+                else { gu_err_invalid_opt("readlink", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("readlink", a); return 1
+        } else { break }
+    }
+    if i >= argc { gu_err_msg("readlink", "missing operand"); return 1 }
+    if argc - i > 1 { no_nl = false }
+    let mut status = 0
+    let mut out: [u8; 4096] = [u8(0); 4096]
+    while i < argc {
+        let p = host_arg_at(i)
+        let mut n = 0
+        if mode == 0 {
+            n = host_readlink(p, &mut out, -100)
+        } else if mode == 2 {
+            n = cmd_readlink_canon(p, true, &mut out)
+        } else {
+            n = cmd_readlink_canon(p, false, &mut out)
+        }
+        if n < 0 {
+            status = 1
+        } else {
+            let _w = gu_write_all(1, &out, 0, n)
+            if zero { let _z = gu_write_byte(1, 0) }
+            else if !no_nl { let _nl = gu_write_byte(1, 10) }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- ls ----------
+struct LsOpts {
+    show_all: bool,
+    almost_all: bool,
+    long_fmt: bool,
+    one_per_line: bool,
+    human: bool,
+    numeric_ids: bool,
+    classify: bool,
+    show_inode: bool,
+    reverse: bool,
+    sort_time: bool,
+    sort_size: bool,
+    no_sort: bool,
+    dir_only: bool,
+    recursive: bool,
+}
+
+fn cmd_ls_print_time(epoch: int) {
+    let dt = gu_epoch_to_utc(epoch)
+    let _m = gu_write_str(1, gu_month_abbr(dt.month))
+    let _s1 = gu_write_byte(1, 32)
+    let _d = gu_write_int_padded(1, dt.day, 2, 32)
+    let _s2 = gu_write_byte(1, 32)
+    let _h = gu_write_int_padded(1, dt.hour, 2, 48)
+    let _c = gu_write_byte(1, 58)
+    let _mi = gu_write_int_padded(1, dt.minute, 2, 48)
+}
+
+fn cmd_ls_print_entry(full_path: &[u8], fplen: int, name: &[u8], nlen: int, opts: LsOpts, show_symlink_target: bool) {
+    let mut st: [u8; 144] = [u8(0); 144]
+    let sr = gu_lstat_slice(full_path, fplen, &mut st)
+    if sr < 0 {
+        let _w = gu_write_all(1, name, 0, nlen)
+        let _nl = gu_write_byte(1, 10)
+        return
+    }
+    let s = gu_stat_decode(&st)
+    if opts.show_inode {
+        let _in = gu_write_int_padded(1, s.ino, 8, 32)
+        let _sp = gu_write_byte(1, 32)
+    }
+    if opts.long_fmt {
+        let mut mb: [u8; 10] = [u8(45); 10]
+        let _mn = gu_fmt_mode_str(s.mode, &mut mb)
+        let _mw = gu_write_all(1, &mb, 0, 10)
+        let _s1 = gu_write_byte(1, 32)
+        let _nlk = gu_write_int_padded(1, s.nlink, 3, 32)
+        let _s2 = gu_write_byte(1, 32)
+        if opts.numeric_ids {
+            let _u = gu_write_int(1, s.uid)
+            let _su = gu_write_byte(1, 32)
+            let _g = gu_write_int(1, s.gid)
+        } else {
+            let mut ub: [u8; 128] = [u8(0); 128]
+            let un = gu_lookup_id_name("/etc/passwd", s.uid, &mut ub)
+            if un > 0 { let _u = gu_write_all(1, &ub, 0, un) }
+            else { let _u = gu_write_int(1, s.uid) }
+            let _su = gu_write_byte(1, 32)
+            let mut gb: [u8; 128] = [u8(0); 128]
+            let gn = gu_lookup_id_name("/etc/group", s.gid, &mut gb)
+            if gn > 0 { let _g = gu_write_all(1, &gb, 0, gn) }
+            else { let _g = gu_write_int(1, s.gid) }
+        }
+        let _s3 = gu_write_byte(1, 32)
+        if opts.human {
+            let mut hb: [u8; 32] = [u8(0); 32]
+            let hn = gu_fmt_human_size(s.size, &mut hb)
+            let _hw = gu_write_padded(1, &hb, hn, 5, 32, false)
+        } else {
+            let _sw = gu_write_int_padded(1, s.size, 8, 32)
+        }
+        let _s4 = gu_write_byte(1, 32)
+        cmd_ls_print_time(s.mtime)
+        let _s5 = gu_write_byte(1, 32)
+    }
+    let _nw = gu_write_all(1, name, 0, nlen)
+    let kind = gu_stat_kind(s.mode)
+    if opts.classify {
+        if kind == GU_FT_DIR { let _c = gu_write_byte(1, 47) }
+        else if kind == GU_FT_LNK and !opts.long_fmt { let _c = gu_write_byte(1, 64) }
+        else if kind == GU_FT_FIFO { let _c = gu_write_byte(1, 124) }
+        else if kind == GU_FT_SOCK { let _c = gu_write_byte(1, 61) }
+        else if (s.mode & 73) != 0 and kind == GU_FT_REG { let _c = gu_write_byte(1, 42) }
+    }
+    if opts.long_fmt and kind == GU_FT_LNK and show_symlink_target {
+        let mut lbuf: [u8; 4096] = [u8(0); 4096]
+        let lt = gu_readlink_slice(full_path, fplen, &mut lbuf)
+        if lt >= 0 {
+            let _ar = gu_write_str(1, " -> ")
+            let _tw = gu_write_all(1, &lbuf, 0, lt)
+        }
+    }
+    let _nl = gu_write_byte(1, 10)
+}
+
+fn cmd_ls_cmp_entries(dir: &[u8], dlen: int, names: &[int], ao: int, al: int, bo: int, bl: int, opts: LsOpts) -> int {
+    let mut r = 0
+    if opts.sort_time or opts.sort_size {
+        let mut na: [u8; 4096] = [u8(0); 4096]
+        let mut nb: [u8; 4096] = [u8(0); 4096]
+        let nav: &mut [u8] = &mut na
+        let nbv: &mut [u8] = &mut nb
+        let mut pa: [u8; 4096] = [u8(0); 4096]
+        let mut pb: [u8; 4096] = [u8(0); 4096]
+        for k in 0..al { if k < 4096 { nav[k] = u8(gu_words_get_byte(names, ao + k) & 255) } }
+        for k in 0..bl { if k < 4096 { nbv[k] = u8(gu_words_get_byte(names, bo + k) & 255) } }
+        let pal = gu_path_join(dir, dlen, nav, al, &mut pa)
+        let pbl = gu_path_join(dir, dlen, nbv, bl, &mut pb)
+        let mut sa: [u8; 144] = [u8(0); 144]
+        let mut sb: [u8; 144] = [u8(0); 144]
+        if gu_lstat_slice(&pa, pal, &mut sa) == 0 and gu_lstat_slice(&pb, pbl, &mut sb) == 0 {
+            if opts.sort_time {
+                let ta = gu_le_i64(&sa, 88)
+                let tb = gu_le_i64(&sb, 88)
+                if ta > tb { r = -1 } else if ta < tb { r = 1 }
+            } else if opts.sort_size {
+                let za = gu_le_i64(&sa, 48)
+                let zb = gu_le_i64(&sb, 48)
+                if za > zb { r = -1 } else if za < zb { r = 1 }
+            }
+        }
+    }
+    if r == 0 {
+        r = gu_words_cmp_range(names, ao, al, bo, bl, false)
+    }
+    if opts.reverse { r = 0 - r }
+    return r
+}
+
+fn cmd_ls_dir(dir: &[u8], dlen: int, opts: LsOpts, print_header: bool, depth: int) -> int {
+    if depth > 64 { gu_err_path_bytes("ls", dir, dlen, -40); return 1 }
+    let dfd = gu_open_dir_slice(dir, dlen)
+    if dfd < 0 { gu_err_path_bytes("ls", dir, dlen, dfd); return 1 }
+    if print_header {
+        let _w = gu_write_all(1, dir, 0, dlen)
+        let _c = gu_write_str(1, ":\n")
+    }
+    let mut dbuf: [u8; 32768] = [u8(0); 32768]
+    let dv: &mut [u8] = &mut dbuf
+    let mut names = alloc_buf(512)
+    let mut nbytes = 0
+    let mut ncap_w = 512
+    let mut idx_cap = 128
+    let mut idxs = alloc_buf(idx_cap * 2)
+    let mut nents = 0
+    let mut total_blocks = 0
+    let mut st: [u8; 144] = [u8(0); 144]
+    let mut jp: [u8; 4096] = [u8(0); 4096]
+    let mut reading = true
+    while reading {
+        let rn = host_read_dir(dfd, dv)
+        if rn <= 0 { reading = false }
+        else {
+            let mut at = 0
+            while at < rn {
+                match gu_parse_dirent(dv, at, rn) {
+                    Err(_) => { reading = false; break },
+                    Ok(ent) => {
+                        let is_dot = gu_is_dot_or_dotdot(dv, ent.name_start, ent.name_end)
+                        let elen = ent.name_end - ent.name_start
+                        let is_hidden = elen > 0 and i64(dv[ent.name_start]) == 46
+                        let mut keep = !is_hidden
+                        if opts.show_all { keep = true }
+                        else if opts.almost_all { keep = !is_dot }
+                        if keep {
+                            let need_w = div_or(nbytes + elen + 7, 8, 1)
+                            if need_w > ncap_w {
+                                names = gu_pbuf_grow(names, need_w)
+                                ncap_w = buf_len(names)
+                            }
+                            let wv: &mut [int] = slice_from_buf(names, ncap_w)
+                            for k in 0..elen {
+                                gu_words_set_byte(wv, nbytes + k, i64(dv[ent.name_start + k]))
+                            }
+                            if nents >= idx_cap {
+                                idxs = gu_pbuf_grow(idxs, idx_cap * 4)
+                                idx_cap = div_or(buf_len(idxs), 2, 1)
+                            }
+                            buf_write(idxs, nents * 2, nbytes)
+                            buf_write(idxs, nents * 2 + 1, elen)
+                            nbytes = nbytes + elen
+                            nents = nents + 1
+                            if opts.long_fmt {
+                                let mut nslice: [u8; 4096] = [u8(0); 4096]
+                                let nsv: &mut [u8] = &mut nslice
+                                for k in 0..elen { if k < 4096 { nsv[k] = dv[ent.name_start + k] } }
+                                let jlen = gu_path_join(dir, dlen, nsv, elen, &mut jp)
+                                if jlen > 0 and gu_lstat_slice(&jp, jlen, &mut st) == 0 {
+                                    total_blocks = total_blocks + gu_le_i64(&st, 64)
+                                }
+                            }
+                        }
+                        at = ent.next
+                    },
+                }
+            }
+        }
+    }
+    let _c = host_close(dfd)
+
+    let nw_ro: &[int] = slice_from_buf(names, buf_len(names))
+    if !opts.no_sort and nents > 1 {
+        let mut tmp = alloc_buf(nents * 2)
+        let mut width = 1
+        while width < nents {
+            let mut left = 0
+            while left < nents {
+                let mut mid = left + width
+                if mid > nents { mid = nents }
+                let mut right = left + width * 2
+                if right > nents { right = nents }
+                let mut lp = left
+                let mut rp = mid
+                let mut op = left
+                while lp < mid and rp < right {
+                    let lo = buf_read(idxs, lp * 2, 0)
+                    let ll = buf_read(idxs, lp * 2 + 1, 0)
+                    let ro = buf_read(idxs, rp * 2, 0)
+                    let rl = buf_read(idxs, rp * 2 + 1, 0)
+                    if cmd_ls_cmp_entries(dir, dlen, nw_ro, lo, ll, ro, rl, opts) <= 0 {
+                        buf_write(tmp, op * 2, lo); buf_write(tmp, op * 2 + 1, ll); lp = lp + 1
+                    } else {
+                        buf_write(tmp, op * 2, ro); buf_write(tmp, op * 2 + 1, rl); rp = rp + 1
+                    }
+                    op = op + 1
+                }
+                while lp < mid {
+                    buf_write(tmp, op * 2, buf_read(idxs, lp * 2, 0))
+                    buf_write(tmp, op * 2 + 1, buf_read(idxs, lp * 2 + 1, 0))
+                    lp = lp + 1; op = op + 1
+                }
+                while rp < right {
+                    buf_write(tmp, op * 2, buf_read(idxs, rp * 2, 0))
+                    buf_write(tmp, op * 2 + 1, buf_read(idxs, rp * 2 + 1, 0))
+                    rp = rp + 1; op = op + 1
+                }
+                left = left + width * 2
+            }
+            buf_copy(idxs, 0, tmp, 0, nents * 2)
+            width = width * 2
+        }
+        free_buf(tmp)
+    }
+
+    if opts.long_fmt {
+        // GNU ls prints 1K-blocks by default (`st_blocks / 2`)
+        let _t = gu_write_str(1, "total ")
+        let _tb = gu_write_int(1, div_or(total_blocks + 1, 2, 0))
+        let _nl = gu_write_byte(1, 10)
+    }
+
+    let mut ent_name: [u8; 4096] = [u8(0); 4096]
+    let env: &mut [u8] = &mut ent_name
+    let mut full: [u8; 4096] = [u8(0); 4096]
+    for e in 0..nents {
+        let eo = buf_read(idxs, e * 2, 0)
+        let el = buf_read(idxs, e * 2 + 1, 0)
+        for k in 0..el { if k < 4096 { env[k] = u8(gu_words_get_byte(nw_ro, eo + k) & 255) } }
+        let fl = gu_path_join(dir, dlen, env, el, &mut full)
+        cmd_ls_print_entry(&full, fl, env, el, opts, true)
+    }
+
+    let mut status = 0
+    if opts.recursive {
+        for e in 0..nents {
+            let eo = buf_read(idxs, e * 2, 0)
+            let el = buf_read(idxs, e * 2 + 1, 0)
+            for k in 0..el { if k < 4096 { env[k] = u8(gu_words_get_byte(nw_ro, eo + k) & 255) } }
+            if !gu_is_dot_or_dotdot(env, 0, el) {
+                let fl = gu_path_join(dir, dlen, env, el, &mut full)
+                if fl > 0 and gu_lstat_slice(&full, fl, &mut st) == 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR {
+                    let _nl = gu_write_byte(1, 10)
+                    if cmd_ls_dir(&full, fl, opts, true, depth + 1) != 0 { status = 1 }
+                }
+            }
+        }
+    }
+    free_buf(idxs)
+    free_buf(names)
+    return status
+}
+
+fn cmd_ls(arg_start: int, argc: int) -> int {
+    let mut show_all = false
+    let mut almost_all = false
+    let mut long_fmt = false
+    let mut one_per_line = false
+    let mut human = false
+    let mut numeric_ids = false
+    let mut classify = false
+    let mut show_inode = false
+    let mut reverse = false
+    let mut sort_time = false
+    let mut sort_size = false
+    let mut no_sort = false
+    let mut dir_only = false
+    let mut recursive = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: ls [OPTION]... [FILE]...\nList information about the FILEs (the current directory by default).\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--all") { show_all = true; i = i + 1 }
+        else if str_eq(a, "--almost-all") { almost_all = true; i = i + 1 }
+        else if str_eq(a, "--human-readable") { human = true; i = i + 1 }
+        else if str_eq(a, "--numeric-uid-gid") { numeric_ids = true; long_fmt = true; i = i + 1 }
+        else if str_eq(a, "--classify") { classify = true; i = i + 1 }
+        else if str_eq(a, "--inode") { show_inode = true; i = i + 1 }
+        else if str_eq(a, "--reverse") { reverse = true; i = i + 1 }
+        else if str_eq(a, "--directory") { dir_only = true; i = i + 1 }
+        else if str_eq(a, "--recursive") { recursive = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 97 { show_all = true }
+                else if c == 65 { almost_all = true }
+                else if c == 108 { long_fmt = true }
+                else if c == 49 { one_per_line = true }
+                else if c == 104 { human = true }
+                else if c == 110 { numeric_ids = true; long_fmt = true }
+                else if c == 70 { classify = true }
+                else if c == 105 { show_inode = true }
+                else if c == 114 { reverse = true }
+                else if c == 116 { sort_time = true; sort_size = false }
+                else if c == 83 { sort_size = true; sort_time = false }
+                else if c == 102 { no_sort = true; show_all = true }
+                else if c == 85 { no_sort = true }
+                else if c == 100 { dir_only = true }
+                else if c == 82 { recursive = true }
+                else { gu_err_invalid_opt("ls", c); return 2 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("ls", a); return 2
+        } else { break }
+    }
+    let opts = new LsOpts {
+        show_all: show_all, almost_all: almost_all, long_fmt: long_fmt,
+        one_per_line: one_per_line, human: human, numeric_ids: numeric_ids,
+        classify: classify, show_inode: show_inode, reverse: reverse,
+        sort_time: sort_time, sort_size: sort_size, no_sort: no_sort,
+        dir_only: dir_only, recursive: recursive,
+    }
+    let mut pb: [u8; 4096] = [u8(0); 4096]
+    let npaths = argc - i
+    if npaths == 0 {
+        if dir_only {
+            let plen = gu_str_copy_to(".", &mut pb)
+            cmd_ls_print_entry(&pb, plen, &pb, plen, opts, true)
+            return 0
+        }
+        let plen = gu_str_copy_to(".", &mut pb)
+        return cmd_ls_dir(&pb, plen, opts, recursive, 0)
+    }
+    let mut status = 0
+    let mut st: [u8; 144] = [u8(0); 144]
+    let multi = npaths > 1 or recursive
+    let mut printed_any = false
+    for k in i..argc {
+        let p = host_arg_at(k)
+        let plen = gu_str_copy_to(p, &mut pb)
+        let sr = gu_lstat_slice(&pb, plen, &mut st)
+        if sr < 0 {
+            gu_err_verb_path("ls", "cannot access", p, sr)
+            status = 2
+            continue
+        }
+        let is_dir = gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+        if dir_only or !is_dir {
+            cmd_ls_print_entry(&pb, plen, &pb, plen, opts, true)
+            printed_any = true
+        } else {
+            if printed_any { let _nl = gu_write_byte(1, 10) }
+            if cmd_ls_dir(&pb, plen, opts, multi, 0) != 0 { status = 2 }
+            printed_any = true
+        }
+    }
+    return status
+}
+
+// ---------- stat ----------
+fn cmd_stat_type_name(mode: int) -> str {
+    let k = gu_stat_kind(mode)
+    if k == GU_FT_REG { return "regular file" }
+    if k == GU_FT_DIR { return "directory" }
+    if k == GU_FT_LNK { return "symbolic link" }
+    if k == GU_FT_FIFO { return "fifo" }
+    if k == GU_FT_CHR { return "character special file" }
+    if k == GU_FT_BLK { return "block special file" }
+    if k == GU_FT_SOCK { return "socket" }
+    return "unknown"
+}
+
+fn cmd_stat_print_fmt(path: str, s: GuStat, fmt: str) {
+    let n = str_len(fmt)
+    let mut i = 0
+    while i < n {
+        let c = str_byte_at(fmt, i)
+        if c == 37 and i + 1 < n {
+            let spec = str_byte_at(fmt, i + 1)
+            if spec == 110 { let _w = gu_write_str(1, path) }          // %n
+            else if spec == 115 { let _w = gu_write_int(1, s.size) }  // %s
+            else if spec == 98 { let _w = gu_write_int(1, s.blocks) } // %b
+            else if spec == 105 { let _w = gu_write_int(1, s.ino) }   // %i
+            else if spec == 104 { let _w = gu_write_int(1, s.nlink) } // %h
+            else if spec == 117 { let _w = gu_write_int(1, s.uid) }   // %u
+            else if spec == 103 { let _w = gu_write_int(1, s.gid) }   // %g
+            else if spec == 97 { let _w = gu_write_u64_base(1, s.mode & 4095, 8) } // %a
+            else if spec == 102 { let _w = gu_write_u64_base(1, s.mode, 16) }       // %f
+            else if spec == 65 {                                      // %A
+                let mut mb: [u8; 10] = [u8(45); 10]
+                let _mn = gu_fmt_mode_str(s.mode, &mut mb)
+                let _mw = gu_write_all(1, &mb, 0, 10)
+            }
+            else if spec == 70 { let _w = gu_write_str(1, cmd_stat_type_name(s.mode)) } // %F
+            else if spec == 100 { let _w = gu_write_int(1, s.dev) }   // %d
+            else if spec == 88 { let _w = gu_write_int(1, s.atime) }  // %X
+            else if spec == 89 { let _w = gu_write_int(1, s.mtime) }  // %Y
+            else if spec == 90 { let _w = gu_write_int(1, s.ctime) }  // %Z
+            else if spec == 111 { let _w = gu_write_int(1, s.blksize) } // %o
+            else if spec == 37 { let _w = gu_write_byte(1, 37) }
+            else {
+                let _1 = gu_write_byte(1, 37)
+                let _2 = gu_write_byte(1, spec)
+            }
+            i = i + 2
+        } else if c == 92 and i + 1 < n {
+            let e = str_byte_at(fmt, i + 1)
+            if e == 110 { let _w = gu_write_byte(1, 10) }
+            else if e == 116 { let _w = gu_write_byte(1, 9) }
+            else if e == 114 { let _w = gu_write_byte(1, 13) }
+            else if e == 92 { let _w = gu_write_byte(1, 92) }
+            else { let _w = gu_write_byte(1, e) }
+            i = i + 2
+        } else {
+            let _w = gu_write_byte(1, c)
+            i = i + 1
+        }
+    }
+}
+
+fn cmd_stat(arg_start: int, argc: int) -> int {
+    let mut deref = false
+    let mut fmt = ""
+    let mut have_fmt = false
+    let mut fmt_newline = true
+    let mut terse = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: stat [OPTION]... FILE...\nDisplay file status.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--dereference") { deref = true; i = i + 1 }
+        else if str_eq(a, "--terse") { terse = true; i = i + 1 }
+        else if str_eq(a, "--format") or str_eq(a, "--printf") {
+            if i + 1 >= argc { gu_err_long_req_arg("stat", a); return 1 }
+            fmt = host_arg_at(i + 1)
+            have_fmt = true
+            fmt_newline = str_eq(a, "--format")
+            i = i + 2
+        } else {
+            let mut handled = false
+            match gu_long_opt_value(a, "--format") {
+                Some(v) => { fmt = v; have_fmt = true; fmt_newline = true; i = i + 1; handled = true }, None => {},
+            }
+            if !handled { match gu_long_opt_value(a, "--printf") {
+                Some(v) => { fmt = v; have_fmt = true; fmt_newline = false; i = i + 1; handled = true }, None => {},
+            }}
+            if handled { continue }
+            if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+                let an = str_len(a)
+                let mut j = 1
+                while j < an {
+                    let c = str_byte_at(a, j)
+                    if c == 76 { deref = true; j = j + 1 }
+                    else if c == 116 { terse = true; j = j + 1 }
+                    else if c == 99 {
+                        let mut val = ""
+                        if j + 1 < an {
+                            val = str_slice(a, j + 1, an)
+                        } else {
+                            if i + 1 >= argc { gu_err_opt_req_arg("stat", c); return 1 }
+                            i = i + 1
+                            val = host_arg_at(i)
+                        }
+                        fmt = val; have_fmt = true; fmt_newline = true
+                        break
+                    } else { gu_err_invalid_opt("stat", c); return 1 }
+                }
+                i = i + 1
+            } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+                gu_err_unrec_opt("stat", a); return 1
+            } else { break }
+        }
+    }
+    if i >= argc { gu_err_msg("stat", "missing operand"); return 1 }
+    let mut status = 0
+    let mut st: [u8; 144] = [u8(0); 144]
+    while i < argc {
+        let p = host_arg_at(i)
+        let sr = if deref { gu_stat_follow_str(p, &mut st) } else { host_lstat(p, &mut st) }
+        if sr < 0 {
+            gu_err_verb_path("stat", "cannot statx", p, sr)
+            status = 1
+        } else {
+            let s = gu_stat_decode(&st)
+            if have_fmt {
+                cmd_stat_print_fmt(p, s, fmt)
+                if fmt_newline { let _nl = gu_write_byte(1, 10) }
+            } else if terse {
+                cmd_stat_print_fmt(p, s, "%n %s %b %f %u %g %d %i %h 0 0 %X %Y %Z 0 %o\n")
+            } else {
+                let _1 = gu_write_str(1, "  File: ")
+                let _2 = gu_write_str(1, p)
+                if gu_stat_kind(s.mode) == GU_FT_LNK {
+                    let mut lb: [u8; 4096] = [u8(0); 4096]
+                    let lt = host_readlink(p, &mut lb, -100)
+                    if lt >= 0 {
+                        let _a = gu_write_str(1, " -> ")
+                        let _lw = gu_write_all(1, &lb, 0, lt)
+                    }
+                }
+                let _nl1 = gu_write_byte(1, 10)
+                let _s1 = gu_write_str(1, "  Size: ")
+                let _s2 = gu_write_int(1, s.size)
+                let _s3 = gu_write_str(1, "\tBlocks: ")
+                let _s4 = gu_write_int(1, s.blocks)
+                let _s5 = gu_write_str(1, "\tIO Block: ")
+                let _s6 = gu_write_int(1, s.blksize)
+                let _s7 = gu_write_byte(1, 32)
+                let _s8 = gu_write_str_nl(1, cmd_stat_type_name(s.mode))
+                let _d1 = gu_write_str(1, "Device: ")
+                let _d2 = gu_write_int(1, s.dev)
+                let _d3 = gu_write_str(1, "\tInode: ")
+                let _d4 = gu_write_int(1, s.ino)
+                let _d5 = gu_write_str(1, "\tLinks: ")
+                let _d6 = gu_write_int(1, s.nlink)
+                let _nl2 = gu_write_byte(1, 10)
+                let mut mb: [u8; 10] = [u8(45); 10]
+                let _mn = gu_fmt_mode_str(s.mode, &mut mb)
+                let _a1 = gu_write_str(1, "Access: (0")
+                let _a2 = gu_write_u64_base(1, s.mode & 4095, 8)
+                let _a3 = gu_write_byte(1, 47)
+                let _a4 = gu_write_all(1, &mb, 0, 10)
+                let _a5 = gu_write_str(1, ")  Uid: (")
+                let _a6 = gu_write_int(1, s.uid)
+                let _a7 = gu_write_str(1, ")  Gid: (")
+                let _a8 = gu_write_int(1, s.gid)
+                let _a9 = gu_write_str_nl(1, ")")
+                let _t1 = gu_write_str(1, "Access: ")
+                let _t2 = gu_write_int(1, s.atime)
+                let _t3 = gu_write_str(1, "\nModify: ")
+                let _t4 = gu_write_int(1, s.mtime)
+                let _t5 = gu_write_str(1, "\nChange: ")
+                let _t6 = gu_write_int(1, s.ctime)
+                let _nl3 = gu_write_byte(1, 10)
+            }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- id ----------
+fn cmd_id_print_entry(file_path: str, id_val: int, name_only: bool, numeric_only: bool) {
+    if numeric_only {
+        let _w = gu_write_int(1, id_val)
+        return
+    }
+    let mut nb: [u8; 128] = [u8(0); 128]
+    let n = gu_lookup_id_name(file_path, id_val, &mut nb)
+    if name_only {
+        if n > 0 { let _w = gu_write_all(1, &nb, 0, n) }
+        else { let _w = gu_write_int(1, id_val) }
+    } else {
+        let _w = gu_write_int(1, id_val)
+        if n > 0 {
+            let _o = gu_write_byte(1, 40)
+            let _nw = gu_write_all(1, &nb, 0, n)
+            let _c = gu_write_byte(1, 41)
+        }
+    }
+}
+
+fn cmd_id(arg_start: int, argc: int) -> int {
+    let mut want_user = false
+    let mut want_group = false
+    let mut want_groups = false
+    let mut name_only = false
+    let mut real_id = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: id [OPTION]...\nPrint user and group information for the current user.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--user") { want_user = true; i = i + 1 }
+        else if str_eq(a, "--group") { want_group = true; i = i + 1 }
+        else if str_eq(a, "--groups") { want_groups = true; i = i + 1 }
+        else if str_eq(a, "--name") { name_only = true; i = i + 1 }
+        else if str_eq(a, "--real") { real_id = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 117 { want_user = true }
+                else if c == 103 { want_group = true }
+                else if c == 71 { want_groups = true }
+                else if c == 110 { name_only = true }
+                else if c == 114 { real_id = true }
+                else { gu_err_invalid_opt("id", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("id", a); return 1
+        } else { break }
+    }
+    let uid = linux_host_identity(if real_id { 0 } else { 1 })
+    let gid = linux_host_identity(if real_id { 2 } else { 3 })
+    if want_user {
+        cmd_id_print_entry("/etc/passwd", uid, name_only, !name_only)
+        let _nl = gu_write_byte(1, 10)
+        return 0
+    }
+    if want_group {
+        cmd_id_print_entry("/etc/group", gid, name_only, !name_only)
+        let _nl = gu_write_byte(1, 10)
+        return 0
+    }
+    let mut gbuf: [u8; 256] = [u8(0); 256]
+    let mut slots = linux_host_groups_count()
+    if slots < 0 { slots = 0 }
+    if slots > 64 { slots = 64 }
+    let ng = if slots > 0 { linux_host_groups(slots, &mut gbuf) } else { 0 }
+    if want_groups {
+        cmd_id_print_entry("/etc/group", gid, name_only, !name_only)
+        if ng > 0 {
+            for k in 0..ng {
+                if k < 64 {
+                    let gv = gu_le_u32(&gbuf, k * 4)
+                    if gv != gid {
+                        let _s = gu_write_byte(1, 32)
+                        cmd_id_print_entry("/etc/group", gv, name_only, !name_only)
+                    }
+                }
+            }
+        }
+        let _nl = gu_write_byte(1, 10)
+        return 0
+    }
+    let _1 = gu_write_str(1, "uid=")
+    cmd_id_print_entry("/etc/passwd", uid, false, false)
+    let _2 = gu_write_str(1, " gid=")
+    cmd_id_print_entry("/etc/group", gid, false, false)
+    let _3 = gu_write_str(1, " groups=")
+    cmd_id_print_entry("/etc/group", gid, false, false)
+    if ng > 0 {
+        for k in 0..ng {
+            if k < 64 {
+                let gv = gu_le_u32(&gbuf, k * 4)
+                if gv != gid {
+                    let _c = gu_write_byte(1, 44)
+                    cmd_id_print_entry("/etc/group", gv, false, false)
+                }
+            }
+        }
+    }
+    let _nl = gu_write_byte(1, 10)
+    return 0
+}
+
+// ---------- whoami ----------
+fn cmd_whoami(arg_start: int, argc: int) -> int {
+    if argc - arg_start == 1 {
+        let a = host_arg_at(arg_start)
+        if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: whoami [OPTION]...\nPrint the user name associated with the current effective user ID.\n")
+            return 0
+        }
+        if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+    }
+    if arg_start < argc {
+        gu_err_msg("whoami", "extra operand")
+        return 1
+    }
+    let euid = linux_host_identity(1)
+    let mut nb: [u8; 128] = [u8(0); 128]
+    let n = gu_lookup_id_name("/etc/passwd", euid, &mut nb)
+    if n > 0 {
+        let _w = gu_write_all(1, &nb, 0, n)
+        let _nl = gu_write_byte(1, 10)
+        return 0
+    }
+    let _w = gu_write_int(1, euid)
+    let _nl = gu_write_byte(1, 10)
+    return 1
+}
