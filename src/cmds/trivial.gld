@@ -1,0 +1,727 @@
+// Commands: true, false, yes, echo, pwd, basename, dirname, printenv, uname, sleep
+// Every command receives `arg_start` (index of first argument after applet name)
+// and `argc` (`host_arg_count()`).
+
+// ---------- true ----------
+fn cmd_true(arg_start: int, argc: int) -> int {
+    if argc - arg_start == 1 {
+        let a = host_arg_at(arg_start)
+        if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: true [ignored command line arguments]\nExit with a status code indicating success.\n")
+        } else if str_eq(a, "--version") {
+            let _w = gu_write_str(1, GU_VERSION)
+        }
+    }
+    return 0
+}
+
+// ---------- false ----------
+fn cmd_false(arg_start: int, argc: int) -> int {
+    if argc - arg_start == 1 {
+        let a = host_arg_at(arg_start)
+        if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: false [ignored command line arguments]\nExit with a status code indicating failure.\n")
+        } else if str_eq(a, "--version") {
+            let _w = gu_write_str(1, GU_VERSION)
+        }
+    }
+    return 1
+}
+
+// ---------- yes ----------
+fn cmd_yes(arg_start: int, argc: int) -> int {
+    if argc - arg_start == 1 {
+        let a = host_arg_at(arg_start)
+        if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: yes [STRING]...\nRepeatedly output a line with all specified STRING(s), or 'y'.\n")
+            return 0
+        }
+        if str_eq(a, "--version") {
+            let _w = gu_write_str(1, GU_VERSION)
+            return 0
+        }
+    }
+    let mut start = arg_start
+    if start < argc and str_eq(host_arg_at(start), "--") {
+        start = start + 1
+    }
+    // Build one line first
+    let mut line: [u8; 8192] = [u8(0); 8192]
+    let lv: &mut [u8] = &mut line
+    let mut llen = 0
+    if start >= argc {
+        lv[0] = u8(121) // 'y'
+        lv[1] = u8(10)  // '\n'
+        llen = 2
+    } else {
+        let mut idx = start
+        while idx < argc {
+            if idx > start and llen < 8192 {
+                lv[llen] = u8(32)
+                llen = llen + 1
+            }
+            let s = host_arg_at(idx)
+            let sn = str_len(s)
+            for j in 0..sn {
+                if llen < 8191 {
+                    lv[llen] = u8(str_byte_at(s, j) & 255)
+                    llen = llen + 1
+                }
+            }
+            idx = idx + 1
+        }
+        if llen < 8192 {
+            lv[llen] = u8(10)
+            llen = llen + 1
+        }
+    }
+    // Tile into 8 KiB output buffer for fast throughput
+    let mut out: [u8; 8192] = [u8(0); 8192]
+    let ov: &mut [u8] = &mut out
+    let mut olen = 0
+    if llen > 0 and llen <= 4096 {
+        while olen + llen <= 8192 {
+            for j in 0..llen {
+                ov[olen + j] = lv[j]
+            }
+            olen = olen + llen
+        }
+    } else {
+        for j in 0..llen { ov[j] = lv[j] }
+        olen = llen
+    }
+    while true {
+        let r = gu_write_all(1, ov, 0, olen)
+        if r < 0 {
+            if r == -32 { return 0 }
+            gu_err_path("yes", "standard output", r)
+            return 1
+        }
+    }
+    return 0
+}
+
+// ---------- echo ----------
+// GNU echo: supports -n, -e, -E; treats `--` literally; stops option parsing
+// at first non-option or unrecognized flag; handles \a \b \c \e \f \n \r \t \v \\ \0NNN \xHH.
+fn cmd_echo_oct(b: int) -> int {
+    if b >= 48 and b <= 55 { return b - 48 }
+    return -1
+}
+
+fn cmd_echo_write_escaped(s: str, stop_out: &mut [int]) -> int {
+    let n = str_len(s)
+    let mut buf: [u8; 4096] = [u8(0); 4096]
+    let bv: &mut [u8] = &mut buf
+    let mut blen = 0
+    let mut i = 0
+    while i < n {
+        let c = str_byte_at(s, i)
+        let mut out_b = c
+        if c == 92 and i + 1 < n {
+            let nxt = str_byte_at(s, i + 1)
+            if nxt == 92 { out_b = 92; i = i + 2 }
+            else if nxt == 97 { out_b = 7; i = i + 2 }   // \a
+            else if nxt == 98 { out_b = 8; i = i + 2 }   // \b
+            else if nxt == 99 {                          // \c
+                if blen > 0 {
+                    let r = gu_write_all(1, bv, 0, blen)
+                    if r < 0 { return r }
+                }
+                if len(stop_out) > 0 { stop_out[0] = 1 }
+                return 0
+            }
+            else if nxt == 101 { out_b = 27; i = i + 2 } // \e
+            else if nxt == 102 { out_b = 12; i = i + 2 } // \f
+            else if nxt == 110 { out_b = 10; i = i + 2 } // \n
+            else if nxt == 114 { out_b = 13; i = i + 2 } // \r
+            else if nxt == 116 { out_b = 9; i = i + 2 }  // \t
+            else if nxt == 118 { out_b = 11; i = i + 2 } // \v
+            else if nxt == 48 {                          // \0NNN (up to 3 octal digits)
+                let mut val = 0
+                let mut k = i + 2
+                let mut digits = 0
+                while k < n and digits < 3 {
+                    let d = cmd_echo_oct(str_byte_at(s, k))
+                    if d < 0 { break }
+                    val = val * 8 + d
+                    k = k + 1
+                    digits = digits + 1
+                }
+                out_b = val & 255
+                i = k
+            }
+            else if nxt == 120 and i + 2 < n and gu_hex_val(str_byte_at(s, i + 2)) >= 0 { // \xHH
+                let h1 = gu_hex_val(str_byte_at(s, i + 2))
+                if i + 3 < n and gu_hex_val(str_byte_at(s, i + 3)) >= 0 {
+                    out_b = h1 * 16 + gu_hex_val(str_byte_at(s, i + 3))
+                    i = i + 4
+                } else {
+                    out_b = h1
+                    i = i + 3
+                }
+            }
+            else {
+                // Unknown escape: output backslash literally
+                out_b = 92
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+        if blen >= 4096 {
+            let r = gu_write_all(1, bv, 0, blen)
+            if r < 0 { return r }
+            blen = 0
+        }
+        bv[blen] = u8(out_b & 255)
+        blen = blen + 1
+    }
+    if blen > 0 {
+        return gu_write_all(1, bv, 0, blen)
+    }
+    return 0
+}
+
+fn cmd_echo(arg_start: int, argc: int) -> int {
+    let mut no_nl = false
+    let mut interp = false
+    let mut i = arg_start
+    // GNU echo only checks --help / --version when POSIXLY_CORRECT isn't set and argc==2
+    // Wait: GNU echo treats -n/-e/-E combos like -neE and stops at first non-option.
+    while i < argc {
+        let a = host_arg_at(i)
+        let an = str_len(a)
+        if an < 2 or str_byte_at(a, 0) != 45 { break }
+        let mut all_valid = true
+        let mut new_nl = no_nl
+        let mut new_interp = interp
+        for j in 1..an {
+            let ch = str_byte_at(a, j)
+            if ch == 110 { new_nl = true }
+            else if ch == 101 { new_interp = true }
+            else if ch == 69 { new_interp = false }
+            else { all_valid = false; break }
+        }
+        if !all_valid { break }
+        no_nl = new_nl
+        interp = new_interp
+        i = i + 1
+    }
+    let mut stop: [int; 1] = [0]
+    let sv: &mut [int] = &mut stop
+    let mut first = true
+    while i < argc {
+        if !first {
+            let sr = gu_write_byte(1, 32)
+            if sr < 0 { return 1 }
+        }
+        first = false
+        let arg = host_arg_at(i)
+        let r = if interp {
+            cmd_echo_write_escaped(arg, sv)
+        } else {
+            gu_write_str(1, arg)
+        }
+        if r < 0 { return 1 }
+        if sv[0] != 0 { return 0 }
+        i = i + 1
+    }
+    if !no_nl {
+        if gu_write_byte(1, 10) < 0 { return 1 }
+    }
+    return 0
+}
+
+// ---------- pwd ----------
+fn cmd_pwd_logical_valid(p: str) -> bool {
+    let n = str_len(p)
+    if n == 0 or str_byte_at(p, 0) != 47 { return false }
+    let mut i = 0
+    while i < n {
+        while i < n and str_byte_at(p, i) == 47 { i = i + 1 }
+        if i >= n { break }
+        let start = i
+        while i < n and str_byte_at(p, i) != 47 { i = i + 1 }
+        let seg_len = i - start
+        if seg_len == 1 and str_byte_at(p, start) == 46 { return false }
+        if seg_len == 2 and str_byte_at(p, start) == 46 and str_byte_at(p, start + 1) == 46 { return false }
+    }
+    let mut st_env: [u8; 144] = [u8(0); 144]
+    let mut st_dot: [u8; 144] = [u8(0); 144]
+    if host_lstat(p, &mut st_env) < 0 { return false }
+    if host_lstat(".", &mut st_dot) < 0 { return false }
+    let se = gu_stat_decode(&st_env)
+    let sd = gu_stat_decode(&st_dot)
+    return se.dev == sd.dev and se.ino == sd.ino
+}
+
+fn cmd_pwd(arg_start: int, argc: int) -> int {
+    let mut logical = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: pwd [OPTION]...\nPrint the full filename of the current working directory.\n  -L, --logical   use PWD from environment\n  -P, --physical  avoid all symlinks (default)\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--logical") { logical = true; i = i + 1 }
+        else if str_eq(a, "--physical") { logical = false; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 76 { logical = true }
+                else if c == 80 { logical = false }
+                else { gu_err_invalid_opt("pwd", c); return 1 }
+            }
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if logical {
+        match gu_env_get("PWD") {
+            Some(pv) => {
+                if cmd_pwd_logical_valid(pv) {
+                    if gu_write_str_nl(1, pv) < 0 { return 1 }
+                    return 0
+                }
+            },
+            None => {},
+        }
+    }
+    let mut buf: [u8; 4096] = [u8(0); 4096]
+    let bv: &mut [u8] = &mut buf
+    match std.os.getcwd_bytes(bv) {
+        Ok(n) => {
+            let plen = n - 1
+            if gu_write_all(1, bv, 0, plen) < 0 { return 1 }
+            if gu_write_byte(1, 10) < 0 { return 1 }
+            return 0
+        },
+        Err(e) => {
+            gu_err_msg("pwd", gu_errno_str(e))
+            return 1
+        },
+    }
+}
+
+// ---------- basename ----------
+fn cmd_basename_emit(name: str, suffix: str, zero: bool) -> int {
+    let base = gu_basename_str(name)
+    let bn = str_len(base)
+    let sn = str_len(suffix)
+    let mut out_len = bn
+    if sn > 0 and bn > sn {
+        let mut match_suf = true
+        for j in 0..sn {
+            if str_byte_at(base, bn - sn + j) != str_byte_at(suffix, j) {
+                match_suf = false
+                break
+            }
+        }
+        if match_suf { out_len = bn - sn }
+    }
+    let r = gu_write_str(1, str_slice(base, 0, out_len))
+    if r < 0 { return r }
+    return gu_write_byte(1, if zero { 0 } else { 10 })
+}
+
+fn cmd_basename(arg_start: int, argc: int) -> int {
+    let mut multiple = false
+    let mut zero = false
+    let mut suffix = ""
+    let mut have_suffix = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: basename NAME [SUFFIX]\n  or:  basename OPTION... NAME...\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--multiple") { multiple = true; i = i + 1 }
+        else if str_eq(a, "--zero") { zero = true; i = i + 1 }
+        else if str_eq(a, "--suffix") {
+            if i + 1 >= argc { gu_err_long_req_arg("basename", "--suffix"); return 1 }
+            suffix = host_arg_at(i + 1)
+            have_suffix = true
+            multiple = true
+            i = i + 2
+        } else {
+            let opt_s = gu_long_opt_value(a, "--suffix")
+            match opt_s {
+                Some(sv) => {
+                    suffix = sv
+                    have_suffix = true
+                    multiple = true
+                    i = i + 1
+                },
+                None => {
+                    if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+                        let mut j = 1
+                        let an = str_len(a)
+                        while j < an {
+                            let c = str_byte_at(a, j)
+                            if c == 97 { multiple = true; j = j + 1 }
+                            else if c == 122 { zero = true; j = j + 1 }
+                            else if c == 115 {
+                                if j + 1 < an {
+                                    suffix = str_slice(a, j + 1, an)
+                                } else {
+                                    if i + 1 >= argc { gu_err_opt_req_arg("basename", c); return 1 }
+                                    i = i + 1
+                                    suffix = host_arg_at(i)
+                                }
+                                have_suffix = true
+                                multiple = true
+                                break
+                            } else {
+                                gu_err_invalid_opt("basename", c)
+                                return 1
+                            }
+                        }
+                        i = i + 1
+                    } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+                        gu_err_unrec_opt("basename", a)
+                        return 1
+                    } else {
+                        break
+                    }
+                },
+            }
+        }
+    }
+    let rem = argc - i
+    if rem == 0 {
+        gu_err_msg("basename", "missing operand")
+        return 1
+    }
+    if !multiple {
+        if rem > 2 {
+            let _1 = gu_write_str(2, "basename: extra operand '")
+            let _2 = gu_write_str(2, host_arg_at(i + 2))
+            let _3 = gu_write_str_nl(2, "'")
+            return 1
+        }
+        let sfx = if rem == 2 { host_arg_at(i + 1) } else { "" }
+        if cmd_basename_emit(host_arg_at(i), sfx, zero) < 0 { return 1 }
+        return 0
+    }
+    while i < argc {
+        let sfx = if have_suffix { suffix } else { "" }
+        if cmd_basename_emit(host_arg_at(i), sfx, zero) < 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---------- dirname ----------
+fn cmd_dirname(arg_start: int, argc: int) -> int {
+    let mut zero = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: dirname [OPTION] NAME...\nOutput each NAME with its last non-slash component and trailing slashes removed.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--zero") { zero = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 122 { zero = true }
+                else { gu_err_invalid_opt("dirname", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("dirname", a)
+            return 1
+        } else {
+            break
+        }
+    }
+    if i >= argc {
+        gu_err_msg("dirname", "missing operand")
+        return 1
+    }
+    while i < argc {
+        let d = gu_dirname_str(host_arg_at(i))
+        if gu_write_str(1, d) < 0 { return 1 }
+        if gu_write_byte(1, if zero { 0 } else { 10 }) < 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+// ---------- printenv ----------
+fn cmd_printenv(arg_start: int, argc: int) -> int {
+    let mut nul = false
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: printenv [OPTION]... [VARIABLE]...\nPrint the values of the specified environment VARIABLE(s).\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--null") { nul = true; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 48 { nul = true }
+                else { gu_err_invalid_opt("printenv", c); return 2 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("printenv", a)
+            return 2
+        } else {
+            break
+        }
+    }
+    let term = if nul { 0 } else { 10 }
+    if i >= argc {
+        let cnt = host_env_count()
+        for k in 0..cnt {
+            if gu_write_str(1, host_env_at(k)) < 0 { return 2 }
+            if gu_write_byte(1, term) < 0 { return 2 }
+        }
+        return 0
+    }
+    let mut status = 0
+    while i < argc {
+        let key = host_arg_at(i)
+        let mut has_eq = false
+        for j in 0..str_len(key) {
+            if str_byte_at(key, j) == 61 { has_eq = true; break }
+        }
+        if has_eq {
+            status = 1
+        } else {
+            match gu_env_get(key) {
+                Some(val) => {
+                    if gu_write_str(1, val) < 0 { return 2 }
+                    if gu_write_byte(1, term) < 0 { return 2 }
+                },
+                None => { status = 1 },
+            }
+        }
+        i = i + 1
+    }
+    return status
+}
+
+// ---------- uname ----------
+fn cmd_uname_emit_field(uts: &[u8], slot: int, first: &mut [int]) -> int {
+    let start = slot * 65
+    let mut n = 0
+    while n < 65 and start + n < len(uts) and i64(uts[start + n]) != 0 {
+        n = n + 1
+    }
+    if first[0] == 0 {
+        if gu_write_byte(1, 32) < 0 { return -1 }
+    }
+    first[0] = 0
+    return gu_write_all(1, uts, start, n)
+}
+
+fn cmd_uname(arg_start: int, argc: int) -> int {
+    let mut mask = 0 // 1=s, 2=n, 4=r, 8=v, 16=m, 32=o
+    let mut i = arg_start
+    let mut end_opts = false
+    while i < argc and !end_opts {
+        let a = host_arg_at(i)
+        if str_eq(a, "--") { end_opts = true; i = i + 1 }
+        else if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: uname [OPTION]...\nPrint certain system information. With no OPTION, same as -s.\n")
+            return 0
+        }
+        else if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+        else if str_eq(a, "--all") { mask = 63; i = i + 1 }
+        else if str_eq(a, "--kernel-name") { mask = mask | 1; i = i + 1 }
+        else if str_eq(a, "--nodename") { mask = mask | 2; i = i + 1 }
+        else if str_eq(a, "--kernel-release") { mask = mask | 4; i = i + 1 }
+        else if str_eq(a, "--kernel-version") { mask = mask | 8; i = i + 1 }
+        else if str_eq(a, "--machine") { mask = mask | 16; i = i + 1 }
+        else if str_eq(a, "--operating-system") { mask = mask | 32; i = i + 1 }
+        else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
+            for j in 1..str_len(a) {
+                let c = str_byte_at(a, j)
+                if c == 97 { mask = 63 }
+                else if c == 115 { mask = mask | 1 }
+                else if c == 110 { mask = mask | 2 }
+                else if c == 114 { mask = mask | 4 }
+                else if c == 118 { mask = mask | 8 }
+                else if c == 109 { mask = mask | 16 }
+                else if c == 111 { mask = mask | 32 }
+                else if c == 112 or c == 105 {
+                    // GNU coreutils 9.1 omits -p/-i or prints "unknown"
+                } else { gu_err_invalid_opt("uname", c); return 1 }
+            }
+            i = i + 1
+        } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
+            gu_err_unrec_opt("uname", a)
+            return 1
+        } else {
+            let _1 = gu_write_str(2, "uname: extra operand '")
+            let _2 = gu_write_str(2, a)
+            let _3 = gu_write_str_nl(2, "'")
+            return 1
+        }
+    }
+    if i < argc {
+        let _1 = gu_write_str(2, "uname: extra operand '")
+        let _2 = gu_write_str(2, host_arg_at(i))
+        let _3 = gu_write_str_nl(2, "'")
+        return 1
+    }
+    if mask == 0 { mask = 1 }
+    let mut uts: [u8; 390] = [u8(0); 390]
+    let uv: &mut [u8] = &mut uts
+    match std.os.uname_bytes(uv) {
+        Err(e) => { gu_err_msg("uname", gu_errno_str(e)); return 1 },
+        Ok(_) => {},
+    }
+    let mut first: [int; 1] = [1]
+    let fv: &mut [int] = &mut first
+    if (mask & 1) != 0 { if cmd_uname_emit_field(uv, 0, fv) < 0 { return 1 } }
+    if (mask & 2) != 0 { if cmd_uname_emit_field(uv, 1, fv) < 0 { return 1 } }
+    if (mask & 4) != 0 { if cmd_uname_emit_field(uv, 2, fv) < 0 { return 1 } }
+    if (mask & 8) != 0 { if cmd_uname_emit_field(uv, 3, fv) < 0 { return 1 } }
+    if (mask & 16) != 0 { if cmd_uname_emit_field(uv, 4, fv) < 0 { return 1 } }
+    if (mask & 32) != 0 {
+        if fv[0] == 0 { if gu_write_byte(1, 32) < 0 { return 1 } }
+        fv[0] = 0
+        if gu_write_str(1, "GNU/Linux") < 0 { return 1 }
+    }
+    if gu_write_byte(1, 10) < 0 { return 1 }
+    return 0
+}
+
+// ---------- sleep ----------
+// Parses non-negative decimal/fractional duration with optional s/m/h/d suffix.
+// Stores seconds in out[0], nanoseconds (0..999999999) in out[1].
+fn cmd_sleep_parse(s: str, out: &mut [int]) -> bool {
+    let n = str_len(s)
+    if n == 0 { return false }
+    let mut i = 0
+    let mut secs = 0
+    let mut saw_digit = false
+    while i < n and gu_is_digit(str_byte_at(s, i)) {
+        saw_digit = true
+        let d = str_byte_at(s, i) - 48
+        if secs <= div_or(9223372036854775807 - d, 10, 0) {
+            secs = secs * 10 + d
+        } else {
+            secs = 9223372036854775807
+        }
+        i = i + 1
+    }
+    let mut nsec = 0
+    let mut scale = 100000000
+    if i < n and str_byte_at(s, i) == 46 {
+        i = i + 1
+        while i < n and gu_is_digit(str_byte_at(s, i)) {
+            saw_digit = true
+            let d = str_byte_at(s, i) - 48
+            if scale > 0 {
+                nsec = nsec + d * scale
+                scale = div_or(scale, 10, 0)
+            }
+            i = i + 1
+        }
+    }
+    if !saw_digit { return false }
+    let mut mult = 1
+    if i < n {
+        if i + 1 != n { return false }
+        let u = str_byte_at(s, i)
+        if u == 115 { mult = 1 }       // s
+        else if u == 109 { mult = 60 } // m
+        else if u == 104 { mult = 3600 } // h
+        else if u == 100 { mult = 86400 } // d
+        else { return false }
+    }
+    let total_ns_frac = nsec * mult
+    let carry_s = div_or(total_ns_frac, 1000000000, 0)
+    let rem_ns = mod_or(total_ns_frac, 1000000000, 0)
+    if secs > div_or(9223372036854775807 - carry_s, mult, 0) {
+        out[0] = 9223372036854775807
+        out[1] = 0
+    } else {
+        out[0] = secs * mult + carry_s
+        out[1] = rem_ns
+    }
+    return true
+}
+
+fn cmd_sleep(arg_start: int, argc: int) -> int {
+    let mut i = arg_start
+    if i < argc and str_eq(host_arg_at(i), "--") { i = i + 1 }
+    else if argc - i == 1 {
+        let a = host_arg_at(i)
+        if str_eq(a, "--help") {
+            let _w = gu_write_str(1, "Usage: sleep NUMBER[SUFFIX]...\nPause for NUMBER seconds. SUFFIX may be 's', 'm', 'h', or 'd'.\n")
+            return 0
+        }
+        if str_eq(a, "--version") { let _w = gu_write_str(1, GU_VERSION); return 0 }
+    }
+    if i >= argc {
+        gu_err_msg("sleep", "missing operand")
+        return 1
+    }
+    let mut total_s = 0
+    let mut total_ns = 0
+    let mut parsed: [int; 2] = [0, 0]
+    let pv: &mut [int] = &mut parsed
+    while i < argc {
+        let a = host_arg_at(i)
+        if !cmd_sleep_parse(a, pv) {
+            let _1 = gu_write_str(2, "sleep: invalid time interval '")
+            let _2 = gu_write_str(2, a)
+            let _3 = gu_write_str_nl(2, "'")
+            return 1
+        }
+        total_ns = total_ns + pv[1]
+        if total_ns >= 1000000000 {
+            total_ns = total_ns - 1000000000
+            if total_s < 9223372036854775807 { total_s = total_s + 1 }
+        }
+        if pv[0] > 9223372036854775807 - total_s {
+            total_s = 9223372036854775807
+        } else {
+            total_s = total_s + pv[0]
+        }
+        i = i + 1
+    }
+    while total_s > 0 {
+        let sleep_res = std.os.clock_nanosleep(Clock::Monotonic, 1000000000)
+        match sleep_res {
+            Err(e) => {
+                if e != -4 { gu_err_msg("sleep", gu_errno_str(e)); return 1 }
+            },
+            Ok(_) => {},
+        }
+        total_s = total_s - 1
+    }
+    if total_ns > 0 {
+        match std.os.clock_nanosleep(Clock::Monotonic, total_ns) {
+            Err(e) => {
+                if e != -4 { gu_err_msg("sleep", gu_errno_str(e)); return 1 }
+            },
+            Ok(_) => {},
+        }
+    }
+    return 0
+}

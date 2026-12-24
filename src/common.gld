@@ -1,0 +1,1319 @@
+// golda-utils: shared runtime helpers (Linux x86-64, pure Golda, zero libc).
+// Single-binary BusyBox-style multicall coreutils with GNU coreutils semantics.
+
+const GU_VERSION: str = "golda-utils 1.0.0\n"
+const GU_PATH_MAX: int = 4096
+const GU_IO_BUF: int = 16384
+const GU_DIR_BUF: int = 32768
+const GU_STAT_SIZE: int = 144
+
+// Linux x86-64 errno constants (positive magnitudes)
+const GU_EPERM: int = 1
+const GU_ENOENT: int = 2
+const GU_EINTR: int = 4
+const GU_EIO: int = 5
+const GU_EBADF: int = 9
+const GU_EAGAIN: int = 11
+const GU_EACCES: int = 13
+const GU_EEXIST: int = 17
+const GU_EXDEV: int = 18
+const GU_ENOTDIR: int = 20
+const GU_EISDIR: int = 21
+const GU_EINVAL: int = 22
+const GU_ENOSPC: int = 28
+const GU_ESPIPE: int = 29
+const GU_EROFS: int = 30
+const GU_EPIPE: int = 32
+const GU_ERANGE: int = 34
+const GU_ENAMETOOLONG: int = 36
+const GU_ENOTEMPTY: int = 39
+const GU_ELOOP: int = 40
+
+// S_IFMT file type codes (mode >> 12 & 15)
+const GU_FT_FIFO: int = 1
+const GU_FT_CHR: int = 2
+const GU_FT_DIR: int = 4
+const GU_FT_BLK: int = 6
+const GU_FT_REG: int = 8
+const GU_FT_LNK: int = 10
+const GU_FT_SOCK: int = 12
+
+struct GuStat {
+    dev: int,
+    ino: int,
+    nlink: int,
+    mode: int,
+    uid: int,
+    gid: int,
+    rdev: int,
+    size: int,
+    blksize: int,
+    blocks: int,
+    atime: int,
+    atime_nsec: int,
+    mtime: int,
+    mtime_nsec: int,
+    ctime: int,
+    ctime_nsec: int,
+}
+
+struct GuDirEntry {
+    next: int,
+    ino: int,
+    name_start: int,
+    name_end: int,
+    kind: int,
+}
+
+struct GuParseInt {
+    ok: bool,
+    value: int,
+    overflow: bool,
+}
+
+// ---------- Low-level checked byte I/O ----------
+
+fn gu_write_all(fd: int, data: &[u8], off: int, count: int) -> int {
+    if count <= 0 { return 0 }
+    if off < 0 or off > len(data) { return -22 }
+    if count > len(data) - off { return -22 }
+    let mut done = 0
+    while done < count {
+        let n = host_write(fd, data, off + done, count - done)
+        if n < 0 { return n }
+        if n == 0 { return -5 }
+        done = done + n
+    }
+    return 0
+}
+
+fn gu_write_byte(fd: int, b: int) -> int {
+    let mut arr: [u8; 1] = [u8(b & 255)]
+    let view: &[u8] = &arr
+    return gu_write_all(fd, view, 0, 1)
+}
+
+fn gu_write_str(fd: int, s: str) -> int {
+    let total = str_len(s)
+    if total <= 0 { return 0 }
+    let mut buf: [u8; 4096] = [u8(0); 4096]
+    let view: &mut [u8] = &mut buf
+    let mut pos = 0
+    while pos < total {
+        let mut chunk = total - pos
+        if chunk > 4096 { chunk = 4096 }
+        for i in 0..chunk {
+            let b = str_byte_at(s, pos + i)
+            view[clamp(i, 0, 4095)] = u8(b & 255)
+        }
+        let r = gu_write_all(fd, view, 0, chunk)
+        if r < 0 { return r }
+        pos = pos + chunk
+    }
+    return 0
+}
+
+fn gu_write_str_nl(fd: int, s: str) -> int {
+    let r = gu_write_str(fd, s)
+    if r < 0 { return r }
+    return gu_write_byte(fd, 10)
+}
+
+fn gu_write_u64_base(fd: int, value: int, base: int) -> int {
+    if base < 2 or base > 16 { return -22 }
+    let mut tmp: [u8; 64] = [u8(0); 64]
+    let view: &mut [u8] = &mut tmp
+    let digits = "0123456789abcdef"
+    if value == 0 {
+        return gu_write_byte(fd, 48)
+    }
+    let mut v = value
+    let mut neg = false
+    if v < 0 and base == 10 {
+        neg = true
+        // Avoid -MIN_I64 overflow
+        if v == -9223372036854775807 - 1 {
+            return gu_write_str(fd, "-9223372036854775808")
+        }
+        v = 0 - v
+    }
+    let mut count = 0
+    let mut unsigned_v = v
+    if v < 0 {
+        // Unsigned formatting for hex/octal of negative int
+        let mut shift = 60
+        if base == 8 { shift = 63 }
+        if base == 16 {
+            let mut started = false
+            while shift >= 0 {
+                let nib = (unsigned_v >> (shift & 63)) & 15
+                if nib != 0 or started or shift == 0 {
+                    started = true
+                    if count < 64 {
+                        view[count] = u8(str_byte_at(digits, nib) & 255)
+                        count = count + 1
+                    }
+                }
+                shift = shift - 4
+            }
+            return gu_write_all(fd, view, 0, count)
+        }
+        if base == 8 {
+            let mut started = false
+            while shift >= 0 {
+                let d_raw = (unsigned_v >> (shift & 63)) & 7
+                let d = if shift == 63 { d_raw & 1 } else { d_raw }
+                if d != 0 or started or shift == 0 {
+                    started = true
+                    if count < 64 {
+                        view[count] = u8((48 + d) & 255)
+                        count = count + 1
+                    }
+                }
+                shift = shift - 3
+            }
+            return gu_write_all(fd, view, 0, count)
+        }
+    }
+    while unsigned_v > 0 and count < 64 {
+        let rem = mod_or(unsigned_v, base, 0)
+        view[count] = u8(str_byte_at(digits, rem) & 255)
+        unsigned_v = div_or(unsigned_v, base, 0)
+        count = count + 1
+    }
+    let mut out: [u8; 66] = [u8(0); 66]
+    let ov: &mut [u8] = &mut out
+    let mut oidx = 0
+    if neg {
+        ov[0] = u8(45)
+        oidx = 1
+    }
+    let mut i = count - 1
+    while i >= 0 {
+        if oidx < 66 {
+            ov[oidx] = view[i]
+            oidx = oidx + 1
+        }
+        i = i - 1
+    }
+    return gu_write_all(fd, ov, 0, oidx)
+}
+
+fn gu_write_int(fd: int, value: int) -> int {
+    return gu_write_u64_base(fd, value, 10)
+}
+
+fn gu_fmt_int(value: int, out: &mut [u8]) -> int {
+    let cap = len(out)
+    if cap <= 0 { return 0 }
+    if value == 0 {
+        out[0] = u8(48)
+        return 1
+    }
+    if value == -9223372036854775807 - 1 {
+        let s = "-9223372036854775808"
+        let n = str_len(s)
+        let mut k = n
+        if k > cap { k = cap }
+        for i in 0..k { out[i] = u8(str_byte_at(s, i) & 255) }
+        return k
+    }
+    let mut v = value
+    let mut neg = false
+    if v < 0 {
+        neg = true
+        v = 0 - v
+    }
+    let mut rev: [u8; 24] = [u8(0); 24]
+    let rv: &mut [u8] = &mut rev
+    let mut count = 0
+    while v > 0 and count < 24 {
+        rv[count] = u8(48 + mod_or(v, 10, 0))
+        v = div_or(v, 10, 0)
+        count = count + 1
+    }
+    let mut pos = 0
+    if neg and pos < cap {
+        out[pos] = u8(45)
+        pos = pos + 1
+    }
+    let mut i = count - 1
+    while i >= 0 and pos < cap {
+        out[pos] = rv[i]
+        pos = pos + 1
+        i = i - 1
+    }
+    return pos
+}
+
+fn gu_fmt_uint_base(value: int, base: int, out: &mut [u8]) -> int {
+    let cap = len(out)
+    if cap <= 0 { return 0 }
+    if base < 2 or base > 16 { return 0 }
+    if value == 0 {
+        out[0] = u8(48)
+        return 1
+    }
+    let digits = "0123456789abcdef"
+    let mut rev: [u8; 64] = [u8(0); 64]
+    let rv: &mut [u8] = &mut rev
+    let mut v = value
+    let mut count = 0
+    if v < 0 and base == 16 {
+        let mut shift = 60
+        let mut started = false
+        while shift >= 0 and count < cap {
+            let nib = (v >> (shift & 63)) & 15
+            if nib != 0 or started or shift == 0 {
+                started = true
+                out[count] = u8(str_byte_at(digits, nib) & 255)
+                count = count + 1
+            }
+            shift = shift - 4
+        }
+        return count
+    }
+    if v < 0 and base == 8 {
+        let mut shift = 63
+        let mut started = false
+        while shift >= 0 and count < cap {
+            let d_raw = (v >> (shift & 63)) & 7
+            let d = if shift == 63 { d_raw & 1 } else { d_raw }
+            if d != 0 or started or shift == 0 {
+                started = true
+                out[count] = u8(48 + d)
+                count = count + 1
+            }
+            shift = shift - 3
+        }
+        return count
+    }
+    while v > 0 and count < 64 {
+        let rem = mod_or(v, base, 0)
+        rv[count] = u8(str_byte_at(digits, rem) & 255)
+        v = div_or(v, base, 0)
+        count = count + 1
+    }
+    let mut pos = 0
+    let mut i = count - 1
+    while i >= 0 and pos < cap {
+        out[pos] = rv[i]
+        pos = pos + 1
+        i = i - 1
+    }
+    return pos
+}
+
+fn gu_write_padded(fd: int, data: &[u8], n: int, width: int, pad_byte: int, left: bool) -> int {
+    let mut pad = width - n
+    if pad < 0 { pad = 0 }
+    if left {
+        let r = gu_write_all(fd, data, 0, n)
+        if r < 0 { return r }
+        for i in 0..pad {
+            let pr = gu_write_byte(fd, pad_byte)
+            if pr < 0 { return pr }
+        }
+        return 0
+    }
+    for i in 0..pad {
+        let pr = gu_write_byte(fd, pad_byte)
+        if pr < 0 { return pr }
+    }
+    return gu_write_all(fd, data, 0, n)
+}
+
+fn gu_write_int_padded(fd: int, value: int, width: int, pad_byte: int) -> int {
+    let mut tmp: [u8; 32] = [u8(0); 32]
+    let tv: &mut [u8] = &mut tmp
+    let n = gu_fmt_int(value, tv)
+    return gu_write_padded(fd, tv, n, width, pad_byte, false)
+}
+
+fn gu_errno_str(neg_errno: int) -> str {
+    let mut e = neg_errno
+    if e < 0 { e = 0 - e }
+    if e == 1 { return "Operation not permitted" }
+    if e == 2 { return "No such file or directory" }
+    if e == 3 { return "No such process" }
+    if e == 4 { return "Interrupted system call" }
+    if e == 5 { return "Input/output error" }
+    if e == 6 { return "No such device or address" }
+    if e == 9 { return "Bad file descriptor" }
+    if e == 11 { return "Resource temporarily unavailable" }
+    if e == 12 { return "Cannot allocate memory" }
+    if e == 13 { return "Permission denied" }
+    if e == 14 { return "Bad address" }
+    if e == 16 { return "Device or resource busy" }
+    if e == 17 { return "File exists" }
+    if e == 18 { return "Invalid cross-device link" }
+    if e == 19 { return "No such device" }
+    if e == 20 { return "Not a directory" }
+    if e == 21 { return "Is a directory" }
+    if e == 22 { return "Invalid argument" }
+    if e == 24 { return "Too many open files" }
+    if e == 27 { return "File too large" }
+    if e == 28 { return "No space left on device" }
+    if e == 29 { return "Illegal seek" }
+    if e == 30 { return "Read-only file system" }
+    if e == 31 { return "Too many links" }
+    if e == 32 { return "Broken pipe" }
+    if e == 34 { return "Numerical result out of range" }
+    if e == 36 { return "File name too long" }
+    if e == 39 { return "Directory not empty" }
+    if e == 40 { return "Too many levels of symbolic links" }
+    return "Unknown system error"
+}
+
+fn gu_err_msg(prog: str, msg: str) {
+    let _1 = gu_write_str(2, prog)
+    let _2 = gu_write_str(2, ": ")
+    let _3 = gu_write_str_nl(2, msg)
+}
+
+fn gu_err_path(prog: str, path: str, neg_errno: int) {
+    let _1 = gu_write_str(2, prog)
+    let _2 = gu_write_str(2, ": ")
+    let _3 = gu_write_str(2, path)
+    let _4 = gu_write_str(2, ": ")
+    let _5 = gu_write_str_nl(2, gu_errno_str(neg_errno))
+}
+
+fn gu_err_path_bytes(prog: str, path: &[u8], n: int, neg_errno: int) {
+    let _1 = gu_write_str(2, prog)
+    let _2 = gu_write_str(2, ": ")
+    let _3 = gu_write_all(2, path, 0, n)
+    let _4 = gu_write_str(2, ": ")
+    let _5 = gu_write_str_nl(2, gu_errno_str(neg_errno))
+}
+
+fn gu_err_verb_path(prog: str, verb: str, path: str, neg_errno: int) {
+    let _1 = gu_write_str(2, prog)
+    let _2 = gu_write_str(2, ": ")
+    let _3 = gu_write_str(2, verb)
+    let _4 = gu_write_str(2, " '")
+    let _5 = gu_write_str(2, path)
+    let _6 = gu_write_str(2, "': ")
+    let _7 = gu_write_str_nl(2, gu_errno_str(neg_errno))
+}
+
+fn gu_err_invalid_opt(prog: str, ch: int) {
+    let _1 = gu_write_str(2, prog)
+    let _2 = gu_write_str(2, ": invalid option -- '")
+    let _3 = gu_write_byte(2, ch)
+    let _4 = gu_write_str_nl(2, "'")
+}
+
+fn gu_err_unrec_opt(prog: str, opt: str) {
+    let _1 = gu_write_str(2, prog)
+    let _2 = gu_write_str(2, ": unrecognized option '")
+    let _3 = gu_write_str(2, opt)
+    let _4 = gu_write_str_nl(2, "'")
+}
+
+fn gu_err_opt_req_arg(prog: str, ch: int) {
+    let _1 = gu_write_str(2, prog)
+    let _2 = gu_write_str(2, ": option requires an argument -- '")
+    let _3 = gu_write_byte(2, ch)
+    let _4 = gu_write_str_nl(2, "'")
+}
+
+fn gu_err_long_req_arg(prog: str, opt: str) {
+    let _1 = gu_write_str(2, prog)
+    let _2 = gu_write_str(2, ": option '")
+    let _3 = gu_write_str(2, opt)
+    let _4 = gu_write_str_nl(2, "' requires an argument")
+}
+
+// ---------- Byte & string utilities ----------
+
+pure fn gu_is_space(b: int) -> bool {
+    return b == 32 or (b >= 9 and b <= 13)
+}
+
+pure fn gu_is_blank(b: int) -> bool {
+    return b == 32 or b == 9
+}
+
+pure fn gu_is_digit(b: int) -> bool {
+    return b >= 48 and b <= 57
+}
+
+pure fn gu_is_alpha(b: int) -> bool {
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+}
+
+pure fn gu_is_alnum(b: int) -> bool {
+    return gu_is_alpha(b) or gu_is_digit(b)
+}
+
+pure fn gu_is_upper(b: int) -> bool {
+    return b >= 65 and b <= 90
+}
+
+pure fn gu_is_lower(b: int) -> bool {
+    return b >= 97 and b <= 122
+}
+
+pure fn gu_is_xdigit(b: int) -> bool {
+    return gu_is_digit(b) or (b >= 65 and b <= 70) or (b >= 97 and b <= 102)
+}
+
+pure fn gu_is_print(b: int) -> bool {
+    return b >= 32 and b <= 126
+}
+
+pure fn gu_is_graph(b: int) -> bool {
+    return b >= 33 and b <= 126
+}
+
+pure fn gu_is_cntrl(b: int) -> bool {
+    return (b >= 0 and b < 32) or b == 127
+}
+
+pure fn gu_is_punct(b: int) -> bool {
+    return gu_is_graph(b) and !gu_is_alnum(b)
+}
+
+pure fn gu_to_lower(b: int) -> int {
+    if b >= 65 and b <= 90 { return b + 32 }
+    return b
+}
+
+pure fn gu_to_upper(b: int) -> int {
+    if b >= 97 and b <= 122 { return b - 32 }
+    return b
+}
+
+pure fn gu_hex_val(b: int) -> int {
+    if b >= 48 and b <= 57 { return b - 48 }
+    if b >= 65 and b <= 70 { return b - 55 }
+    if b >= 97 and b <= 102 { return b - 87 }
+    return -1
+}
+
+fn gu_str_copy_to(s: str, out: &mut [u8]) -> int {
+    let n = str_len(s)
+    let cap = len(out)
+    let mut k = n
+    if k > cap { k = cap }
+    for i in 0..k {
+        out[i] = u8(str_byte_at(s, i) & 255)
+    }
+    return k
+}
+
+fn gu_bytes_eq_str(data: &[u8], off: int, count: int, s: str) -> bool {
+    if count != str_len(s) { return false }
+    if off < 0 or off + count > len(data) { return false }
+    for i in 0..count {
+        if i64(data[off + i]) != str_byte_at(s, i) { return false }
+    }
+    return true
+}
+
+fn gu_str_starts_with(s: str, prefix: str) -> bool {
+    let pn = str_len(prefix)
+    if str_len(s) < pn { return false }
+    for i in 0..pn {
+        if str_byte_at(s, i) != str_byte_at(prefix, i) { return false }
+    }
+    return true
+}
+
+fn gu_long_opt_value(arg: str, name: str) -> Option[str] {
+    let nn = str_len(name)
+    let an = str_len(arg)
+    if an <= nn { return Option::[str]::None }
+    if str_byte_at(arg, nn) != 61 { return Option::[str]::None }
+    for i in 0..nn {
+        if str_byte_at(arg, i) != str_byte_at(name, i) { return Option::[str]::None }
+    }
+    return Some(str_slice(arg, nn + 1, an))
+}
+
+fn gu_parse_int(s: str) -> GuParseInt {
+    let n = str_len(s)
+    let mut i = 0
+    while i < n and gu_is_space(str_byte_at(s, i)) {
+        i = i + 1
+    }
+    if i >= n {
+        return new GuParseInt { ok: false, value: 0, overflow: false }
+    }
+    let mut neg = false
+    let first = str_byte_at(s, i)
+    if first == 45 {
+        neg = true
+        i = i + 1
+    } else if first == 43 {
+        i = i + 1
+    }
+    if i >= n or !gu_is_digit(str_byte_at(s, i)) {
+        return new GuParseInt { ok: false, value: 0, overflow: false }
+    }
+    let mut acc = 0
+    let mut overflow = false
+    // Accumulate as negative to cover MIN_I64 (-9223372036854775808) cleanly
+    let limit = if neg { -9223372036854775807 - 1 } else { -9223372036854775807 }
+    let limit_div10 = div_or(limit, 10, 0)
+    let limit_rem = mod_or(limit, 10, 0)
+    while i < n {
+        let ch = str_byte_at(s, i)
+        if !gu_is_digit(ch) {
+            return new GuParseInt { ok: false, value: 0, overflow: false }
+        }
+        let d = ch - 48
+        if acc < limit_div10 or (acc == limit_div10 and (0 - d) < limit_rem) {
+            overflow = true
+        } else {
+            acc = acc * 10 - d
+        }
+        i = i + 1
+    }
+    if overflow {
+        let clamped = if neg { -9223372036854775807 - 1 } else { 9223372036854775807 }
+        return new GuParseInt { ok: false, value: clamped, overflow: true }
+    }
+    let final_val = if neg { acc } else { 0 - acc }
+    return new GuParseInt { ok: true, value: final_val, overflow: false }
+}
+
+// Parses GNU size suffixes: b(512), kB(1000), K/KiB(1024), MB(10^6), M/MiB(2^20),
+// GB(10^9), G/GiB(2^30), TB(10^12), T/TiB(2^40), PB(10^15), P/PiB(2^50).
+fn gu_parse_size(s: str) -> GuParseInt {
+    let n = str_len(s)
+    if n == 0 { return new GuParseInt { ok: false, value: 0, overflow: false } }
+    let mut i = 0
+    while i < n and gu_is_space(str_byte_at(s, i)) { i = i + 1 }
+    if i >= n { return new GuParseInt { ok: false, value: 0, overflow: false } }
+    let start_num = i
+    if str_byte_at(s, i) == 43 or str_byte_at(s, i) == 45 { i = i + 1 }
+    let digit_start = i
+    while i < n and gu_is_digit(str_byte_at(s, i)) { i = i + 1 }
+    if i == digit_start { return new GuParseInt { ok: false, value: 0, overflow: false } }
+    let num_res = gu_parse_int(str_slice(s, start_num, i))
+    if !num_res.ok { return num_res }
+    if i == n { return num_res }
+    let suf = str_slice(s, i, n)
+    let mut mult = 1
+    if str_eq(suf, "b") { mult = 512 }
+    else if str_eq(suf, "kB") or str_eq(suf, "KB") { mult = 1000 }
+    else if str_eq(suf, "K") or str_eq(suf, "k") or str_eq(suf, "KiB") { mult = 1024 }
+    else if str_eq(suf, "MB") { mult = 1000000 }
+    else if str_eq(suf, "M") or str_eq(suf, "m") or str_eq(suf, "MiB") { mult = 1048576 }
+    else if str_eq(suf, "GB") { mult = 1000000000 }
+    else if str_eq(suf, "G") or str_eq(suf, "g") or str_eq(suf, "GiB") { mult = 1073741824 }
+    else if str_eq(suf, "TB") { mult = 1000000000000 }
+    else if str_eq(suf, "T") or str_eq(suf, "t") or str_eq(suf, "TiB") { mult = 1099511627776 }
+    else if str_eq(suf, "PB") { mult = 1000000000000000 }
+    else if str_eq(suf, "P") or str_eq(suf, "p") or str_eq(suf, "PiB") { mult = 1125899906842624 }
+    else { return new GuParseInt { ok: false, value: 0, overflow: false } }
+    let max_i64 = 9223372036854775807
+    let v = num_res.value
+    if v < 0 {
+        let min_i64 = -9223372036854775807 - 1
+        if v < div_or(min_i64, mult, 0) {
+            return new GuParseInt { ok: false, value: min_i64, overflow: true }
+        }
+        return new GuParseInt { ok: true, value: v * mult, overflow: false }
+    }
+    if v > div_or(max_i64, mult, 0) {
+        return new GuParseInt { ok: false, value: max_i64, overflow: true }
+    }
+    return new GuParseInt { ok: true, value: v * mult, overflow: false }
+}
+
+// ---------- Path & byte-slice host syscall wrappers ----------
+// Always copy caller &[u8] slices into private stack buffer before bytes_as_str
+// to respect Golda's borrow-checker aliasing rule (see runtime/std_os_linux.gld).
+
+fn gu_open_slice(path: &[u8], plen: int, mode: int) -> int {
+    if plen < 0 or plen > 4095 or plen > len(path) { return -36 }
+    let mut copy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..plen {
+        if i < len(path) {
+            copy[clamp(i, 0, 4095)] = path[i]
+        }
+    }
+    let view: &[u8] = &copy
+    return host_open(bytes_as_str(view.slice(0, plen)), mode)
+}
+
+fn gu_open_dir_slice(path: &[u8], plen: int) -> int {
+    if plen < 0 or plen > 4095 or plen > len(path) { return -36 }
+    let mut copy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..plen {
+        if i < len(path) {
+            copy[clamp(i, 0, 4095)] = path[i]
+        }
+    }
+    let view: &[u8] = &copy
+    return host_open_dir(bytes_as_str(view.slice(0, plen)))
+}
+
+fn gu_lstat_slice(path: &[u8], plen: int, out: &mut [u8]) -> int {
+    if plen < 0 or plen > 4095 or plen > len(path) { return -36 }
+    let mut copy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..plen {
+        if i < len(path) {
+            copy[clamp(i, 0, 4095)] = path[i]
+        }
+    }
+    let view: &[u8] = &copy
+    return host_lstat(bytes_as_str(view.slice(0, plen)), out)
+}
+
+fn gu_readlink_slice(path: &[u8], plen: int, out: &mut [u8]) -> int {
+    if plen <= 0 { return -2 }
+    if plen > 4095 or plen > len(path) { return -36 }
+    let mut copy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..plen {
+        if i < len(path) {
+            copy[clamp(i, 0, 4095)] = path[i]
+        }
+    }
+    let view: &[u8] = &copy
+    return host_readlink(bytes_as_str(view.slice(0, plen)), out, -100)
+}
+
+fn gu_symlink_slice(target: &[u8], tlen: int, linkp: &[u8], llen: int) -> int {
+    if tlen < 0 or tlen > 4095 or tlen > len(target) { return -36 }
+    if llen < 0 or llen > 4095 or llen > len(linkp) { return -36 }
+    let mut tcopy: [u8; 4096] = [u8(0); 4096]
+    let mut lcopy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..tlen {
+        if i < len(target) { tcopy[clamp(i, 0, 4095)] = target[i] }
+    }
+    for i in 0..llen {
+        if i < len(linkp) { lcopy[clamp(i, 0, 4095)] = linkp[i] }
+    }
+    let tv: &[u8] = &tcopy
+    let lv: &[u8] = &lcopy
+    return host_symlink(bytes_as_str(tv.slice(0, tlen)), bytes_as_str(lv.slice(0, llen)), -100)
+}
+
+fn gu_link_slice(oldp: &[u8], olen: int, newp: &[u8], nlen: int, follow: bool) -> int {
+    if olen < 0 or olen > 4095 or olen > len(oldp) { return -36 }
+    if nlen < 0 or nlen > 4095 or nlen > len(newp) { return -36 }
+    let mut ocopy: [u8; 4096] = [u8(0); 4096]
+    let mut ncopy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..olen {
+        if i < len(oldp) { ocopy[clamp(i, 0, 4095)] = oldp[i] }
+    }
+    for i in 0..nlen {
+        if i < len(newp) { ncopy[clamp(i, 0, 4095)] = newp[i] }
+    }
+    let ov: &[u8] = &ocopy
+    let nv: &[u8] = &ncopy
+    let flags = if follow { 1024 } else { 0 }
+    return host_linkat(bytes_as_str(ov.slice(0, olen)), bytes_as_str(nv.slice(0, nlen)), -100, -100, flags)
+}
+
+fn gu_mkdir_slice(path: &[u8], plen: int, mode: int) -> int {
+    if plen < 0 or plen > 4095 or plen > len(path) { return -36 }
+    let mut copy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..plen {
+        if i < len(path) { copy[clamp(i, 0, 4095)] = path[i] }
+    }
+    let view: &[u8] = &copy
+    return host_mkdir(bytes_as_str(view.slice(0, plen)), mode)
+}
+
+fn gu_remove_slice(path: &[u8], plen: int, is_dir: bool) -> int {
+    if plen < 0 or plen > 4095 or plen > len(path) { return -36 }
+    let mut copy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..plen {
+        if i < len(path) { copy[clamp(i, 0, 4095)] = path[i] }
+    }
+    let view: &[u8] = &copy
+    let kind = if is_dir { 1 } else { 0 }
+    return host_remove(bytes_as_str(view.slice(0, plen)), kind)
+}
+
+fn gu_rename_slice(src: &[u8], slen: int, dst: &[u8], dlen: int) -> int {
+    if slen < 0 or slen > 4095 or slen > len(src) { return -36 }
+    if dlen < 0 or dlen > 4095 or dlen > len(dst) { return -36 }
+    let mut scopy: [u8; 4096] = [u8(0); 4096]
+    let mut dcopy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..slen {
+        if i < len(src) { scopy[clamp(i, 0, 4095)] = src[i] }
+    }
+    for i in 0..dlen {
+        if i < len(dst) { dcopy[clamp(i, 0, 4095)] = dst[i] }
+    }
+    let sv: &[u8] = &scopy
+    let dv: &[u8] = &dcopy
+    return host_rename(bytes_as_str(sv.slice(0, slen)), bytes_as_str(dv.slice(0, dlen)))
+}
+
+fn gu_chmod_slice(path: &[u8], plen: int, mode: int) -> int {
+    if plen < 0 or plen > 4095 or plen > len(path) { return -36 }
+    let mut copy: [u8; 4096] = [u8(0); 4096]
+    for i in 0..plen {
+        if i < len(path) { copy[clamp(i, 0, 4095)] = path[i] }
+    }
+    let view: &[u8] = &copy
+    return host_chmod(bytes_as_str(view.slice(0, plen)), mode)
+}
+
+fn gu_path_join(dir: &[u8], dlen: int, name: &[u8], nlen: int, out: &mut [u8]) -> int {
+    let cap = len(out)
+    if dlen < 0 or nlen < 0 { return -22 }
+    let mut pos = 0
+    for i in 0..dlen {
+        if pos >= cap { return -36 }
+        if i < len(dir) {
+            out[pos] = dir[i]
+            pos = pos + 1
+        }
+    }
+    if pos > 0 and i64(out[pos - 1]) != 47 {
+        if pos >= cap { return -36 }
+        out[pos] = u8(47)
+        pos = pos + 1
+    }
+    for i in 0..nlen {
+        if pos >= cap { return -36 }
+        if i < len(name) {
+            out[pos] = name[i]
+            pos = pos + 1
+        }
+    }
+    return pos
+}
+
+fn gu_basename_str(path: str) -> str {
+    let n = str_len(path)
+    if n == 0 { return "" }
+    let mut end = n
+    while end > 0 and str_byte_at(path, end - 1) == 47 {
+        end = end - 1
+    }
+    if end == 0 { return "/" }
+    let mut start = end
+    while start > 0 and str_byte_at(path, start - 1) != 47 {
+        start = start - 1
+    }
+    return str_slice(path, start, end)
+}
+
+fn gu_dirname_str(path: str) -> str {
+    let n = str_len(path)
+    if n == 0 { return "." }
+    let mut end = n
+    while end > 0 and str_byte_at(path, end - 1) == 47 {
+        end = end - 1
+    }
+    if end == 0 { return "/" }
+    while end > 0 and str_byte_at(path, end - 1) != 47 {
+        end = end - 1
+    }
+    if end == 0 { return "." }
+    while end > 1 and str_byte_at(path, end - 1) == 47 {
+        end = end - 1
+    }
+    return str_slice(path, 0, end)
+}
+
+fn gu_basename_slice(path: &[u8], plen: int, out: &mut [u8]) -> int {
+    let mut end = plen
+    if end > len(path) { end = len(path) }
+    while end > 0 and i64(path[end - 1]) == 47 { end = end - 1 }
+    if end == 0 {
+        if plen > 0 and len(out) > 0 {
+            out[0] = u8(47)
+            return 1
+        }
+        return 0
+    }
+    let mut start = end
+    while start > 0 and i64(path[start - 1]) != 47 { start = start - 1 }
+    let n = end - start
+    if n > len(out) { return -36 }
+    for i in 0..n { out[i] = path[start + i] }
+    return n
+}
+
+fn gu_dirname_slice(path: &[u8], plen: int, out: &mut [u8]) -> int {
+    let mut end = plen
+    if end > len(path) { end = len(path) }
+    if end == 0 {
+        if len(out) > 0 {
+            out[0] = u8(46)
+            return 1
+        }
+        return -36
+    }
+    while end > 0 and i64(path[end - 1]) == 47 { end = end - 1 }
+    if end == 0 {
+        if len(out) > 0 {
+            out[0] = u8(47)
+            return 1
+        }
+        return -36
+    }
+    while end > 0 and i64(path[end - 1]) != 47 { end = end - 1 }
+    if end == 0 {
+        if len(out) > 0 {
+            out[0] = u8(46)
+            return 1
+        }
+        return -36
+    }
+    while end > 1 and i64(path[end - 1]) == 47 { end = end - 1 }
+    if end > len(out) { return -36 }
+    for i in 0..end { out[i] = path[i] }
+    return end
+}
+
+// ---------- Linux x86-64 stat & dirent64 decoders ----------
+
+pure fn gu_le_u32(bytes: &[u8], at: int) -> int {
+    if at < 0 or at + 4 > len(bytes) { return 0 }
+    let mut v = 0
+    for i in 0..4 {
+        v = v | (i64(bytes[at + i]) << (i * 8))
+    }
+    return v
+}
+
+pure fn gu_le_i64(bytes: &[u8], at: int) -> int {
+    if at < 0 or at + 8 > len(bytes) { return 0 }
+    let mut v = 0
+    for i in 0..8 {
+        v = v | (i64(bytes[at + i]) << (i * 8))
+    }
+    return v
+}
+
+pure fn gu_le_u16(bytes: &[u8], at: int) -> int {
+    if at < 0 or at + 2 > len(bytes) { return 0 }
+    return i64(bytes[at]) | (i64(bytes[at + 1]) << 8)
+}
+
+fn gu_stat_decode(bytes: &[u8]) -> GuStat {
+    return new GuStat {
+        dev: gu_le_i64(bytes, 0),
+        ino: gu_le_i64(bytes, 8),
+        nlink: gu_le_i64(bytes, 16),
+        mode: gu_le_u32(bytes, 24),
+        uid: gu_le_u32(bytes, 28),
+        gid: gu_le_u32(bytes, 32),
+        rdev: gu_le_i64(bytes, 40),
+        size: gu_le_i64(bytes, 48),
+        blksize: gu_le_i64(bytes, 56),
+        blocks: gu_le_i64(bytes, 64),
+        atime: gu_le_i64(bytes, 72),
+        atime_nsec: gu_le_i64(bytes, 80),
+        mtime: gu_le_i64(bytes, 88),
+        mtime_nsec: gu_le_i64(bytes, 96),
+        ctime: gu_le_i64(bytes, 104),
+        ctime_nsec: gu_le_i64(bytes, 112),
+    }
+}
+
+pure fn gu_stat_kind(mode: int) -> int {
+    return (mode >> 12) & 15
+}
+
+pure fn gu_stat_perms(mode: int) -> int {
+    return mode & 4095
+}
+
+// Follows symlink chain up to 40 hops (POSIX SYMLOOP_MAX) using host_lstat + host_readlink.
+fn gu_stat_follow_slice(path: &[u8], plen: int, out_stat: &mut [u8]) -> int {
+    if plen <= 0 { return -2 }
+    if plen > 4095 { return -36 }
+    let mut cur: [u8; 4096] = [u8(0); 4096]
+    let cv: &mut [u8] = &mut cur
+    let mut clen = plen
+    for i in 0..clen {
+        if i < len(path) { cv[i] = path[i] }
+    }
+    let mut target: [u8; 4096] = [u8(0); 4096]
+    let tv: &mut [u8] = &mut target
+    let mut dirbuf: [u8; 4096] = [u8(0); 4096]
+    let dv: &mut [u8] = &mut dirbuf
+    let mut nextbuf: [u8; 4096] = [u8(0); 4096]
+    let nv: &mut [u8] = &mut nextbuf
+    let mut hops = 0
+    while hops <= 40 {
+        let rc = gu_lstat_slice(cv, clen, out_stat)
+        if rc < 0 { return rc }
+        let mode = gu_le_u32(out_stat, 24)
+        if gu_stat_kind(mode) != GU_FT_LNK {
+            return rc
+        }
+        if hops == 40 { return -40 }
+        let tlen = gu_readlink_slice(cv, clen, tv)
+        if tlen < 0 { return tlen }
+        if tlen == 0 { return -2 }
+        if i64(tv[0]) == 47 {
+            for i in 0..tlen { cv[i] = tv[i] }
+            clen = tlen
+        } else {
+            let dlen = gu_dirname_slice(cv, clen, dv)
+            if dlen < 0 { return dlen }
+            let nlen = gu_path_join(dv, dlen, tv, tlen, nv)
+            if nlen < 0 { return nlen }
+            for i in 0..nlen { cv[i] = nv[i] }
+            clen = nlen
+        }
+        hops = hops + 1
+    }
+    return -40
+}
+
+fn gu_stat_follow_str(path: str, out_stat: &mut [u8]) -> int {
+    let n = str_len(path)
+    if n <= 0 { return -2 }
+    if n > 4095 { return -36 }
+    let mut pbuf: [u8; 4096] = [u8(0); 4096]
+    let pv: &mut [u8] = &mut pbuf
+    let plen = gu_str_copy_to(path, pv)
+    return gu_stat_follow_slice(pv, plen, out_stat)
+}
+
+fn gu_parse_dirent(bytes: &[u8], at: int, used: int) -> Result[GuDirEntry, int] {
+    if used < 0 or used > len(bytes) or at < 0 or at > used { return Err(-22) }
+    if used - at < 24 { return Err(-5) }
+    let ino = gu_le_i64(bytes, at)
+    let reclen = gu_le_u16(bytes, at + 16)
+    if reclen < 24 or (reclen & 7) != 0 or reclen > used - at { return Err(-5) }
+    let next = at + reclen
+    let kind = i64(bytes[at + 18])
+    let start = at + 19
+    let mut end = start
+    let mut done = false
+    while end < next and !done {
+        if i64(bytes[end]) == 0 {
+            done = true
+        } else {
+            end = end + 1
+        }
+    }
+    if !done or end == start { return Err(-5) }
+    return Ok(new GuDirEntry { next: next, ino: ino, name_start: start, name_end: end, kind: kind })
+}
+
+fn gu_is_dot_or_dotdot(data: &[u8], start: int, end: int) -> bool {
+    let n = end - start
+    if n == 1 and i64(data[start]) == 46 { return true }
+    if n == 2 and i64(data[start]) == 46 and i64(data[start + 1]) == 46 { return true }
+    return false
+}
+
+// ---------- Environment lookup ----------
+
+fn gu_env_get(key: str) -> Option[str] {
+    let kn = str_len(key)
+    if kn == 0 { return Option::[str]::None }
+    let count = host_env_count()
+    for idx in 0..count {
+        let entry = host_env_at(idx)
+        let en = str_len(entry)
+        if en > kn and str_byte_at(entry, kn) == 61 {
+            let mut same = true
+            for j in 0..kn {
+                if str_byte_at(entry, j) != str_byte_at(key, j) {
+                    same = false
+                    break
+                }
+            }
+            if same {
+                return Some(str_slice(entry, kn + 1, en))
+            }
+        }
+    }
+    return Option::[str]::None
+}
+
+// ---------- /etc/passwd & /etc/group name lookup ----------
+
+fn gu_lookup_id_name(file_path: str, target_id: int, out: &mut [u8]) -> int {
+    let fd = host_open(file_path, 0)
+    if fd < 0 { return -1 }
+    let mut rbuf: [u8; 4096] = [u8(0); 4096]
+    let rv: &mut [u8] = &mut rbuf
+    let mut line: [u8; 1024] = [u8(0); 1024]
+    let lv: &mut [u8] = &mut line
+    let mut llen = 0
+    let mut found = -1
+    let mut running = true
+    while running {
+        let n = host_read(fd, rv, 0, 4096)
+        if n <= 0 {
+            running = false
+        } else {
+            for i in 0..n {
+                let b = i64(rv[i])
+                if b == 10 {
+                    let m = gu_match_passwd_line(lv, llen, target_id, out)
+                    if m >= 0 {
+                        found = m
+                        running = false
+                        break
+                    }
+                    llen = 0
+                } else {
+                    if llen < 1024 {
+                        lv[llen] = u8(b & 255)
+                        llen = llen + 1
+                    }
+                }
+            }
+        }
+    }
+    if found < 0 and llen > 0 {
+        found = gu_match_passwd_line(lv, llen, target_id, out)
+    }
+    let _c = host_close(fd)
+    return found
+}
+
+fn gu_match_passwd_line(line: &[u8], llen: int, target_id: int, out: &mut [u8]) -> int {
+    // Format: name:pw:id:...
+    let mut c1 = -1
+    let mut c2 = -1
+    let mut c3 = -1
+    for i in 0..llen {
+        if i64(line[i]) == 58 {
+            if c1 < 0 { c1 = i }
+            else if c2 < 0 { c2 = i }
+            else if c3 < 0 { c3 = i; break }
+        }
+    }
+    if c1 <= 0 or c2 < 0 or c3 < 0 { return -1 }
+    let mut id_val = 0
+    let mut any = false
+    for i in (c2 + 1)..c3 {
+        let d = i64(line[i])
+        if !gu_is_digit(d) { return -1 }
+        if id_val > 922337203685477580 { return -1 }
+        id_val = id_val * 10 + (d - 48)
+        any = true
+    }
+    if !any or id_val != target_id { return -1 }
+    let mut n = c1
+    if n > len(out) { n = len(out) }
+    for i in 0..n { out[i] = line[i] }
+    return n
+}
+
+// ---------- Mode & permission formatting (ls / stat) ----------
+
+fn gu_fmt_mode_str(mode: int, out: &mut [u8]) -> int {
+    if len(out) < 10 { return 0 }
+    let k = gu_stat_kind(mode)
+    let mut ch = 63 // '?'
+    if k == GU_FT_REG { ch = 45 } // '-'
+    else if k == GU_FT_DIR { ch = 100 } // 'd'
+    else if k == GU_FT_LNK { ch = 108 } // 'l'
+    else if k == GU_FT_CHR { ch = 99 } // 'c'
+    else if k == GU_FT_BLK { ch = 98 } // 'b'
+    else if k == GU_FT_FIFO { ch = 112 } // 'p'
+    else if k == GU_FT_SOCK { ch = 115 } // 's'
+    out[0] = u8(ch)
+    out[1] = u8(if (mode & 256) != 0 { 114 } else { 45 })
+    out[2] = u8(if (mode & 128) != 0 { 119 } else { 45 })
+    let ux = (mode & 64) != 0
+    let su = (mode & 2048) != 0
+    out[3] = u8(if su { if ux { 115 } else { 83 } } else { if ux { 120 } else { 45 } })
+    out[4] = u8(if (mode & 32) != 0 { 114 } else { 45 })
+    out[5] = u8(if (mode & 16) != 0 { 119 } else { 45 })
+    let gx = (mode & 8) != 0
+    let sg = (mode & 1024) != 0
+    out[6] = u8(if sg { if gx { 115 } else { 83 } } else { if gx { 120 } else { 45 } })
+    out[7] = u8(if (mode & 4) != 0 { 114 } else { 45 })
+    out[8] = u8(if (mode & 2) != 0 { 119 } else { 45 })
+    let ox = (mode & 1) != 0
+    let st = (mode & 512) != 0
+    out[9] = u8(if st { if ox { 116 } else { 84 } } else { if ox { 120 } else { 45 } })
+    return 10
+}
+
+// ---------- Mode parsing (octal & symbolic) for chmod / mkdir ----------
+
+fn gu_parse_mode(spec: str, current_mode: int, is_dir: bool) -> Result[int, int] {
+    let n = str_len(spec)
+    if n == 0 { return Err(-22) }
+    // Check pure octal mode first
+    let mut all_oct = true
+    for i in 0..n {
+        let c = str_byte_at(spec, i)
+        if c < 48 or c > 55 {
+            all_oct = false
+            break
+        }
+    }
+    if all_oct {
+        let mut val = 0
+        for i in 0..n {
+            val = val * 8 + (str_byte_at(spec, i) - 48)
+            if val > 4095 { return Err(-22) }
+        }
+        return Ok(val)
+    }
+    let mut mode = current_mode & 4095
+    let mut i = 0
+    while i < n {
+        let mut who = 0 // 1=u, 2=g, 4=o
+        while i < n {
+            let c = str_byte_at(spec, i)
+            if c == 117 { who = who | 1; i = i + 1 }
+            else if c == 103 { who = who | 2; i = i + 1 }
+            else if c == 111 { who = who | 4; i = i + 1 }
+            else if c == 97 { who = 7; i = i + 1 }
+            else { break }
+        }
+        if who == 0 { who = 7 }
+        let mut any_op = false
+        while i < n {
+            let op = str_byte_at(spec, i)
+            if op != 43 and op != 45 and op != 61 { break }
+            any_op = true
+            i = i + 1
+            let mut bits = 0
+            while i < n {
+                let pc = str_byte_at(spec, i)
+                if pc == 114 { bits = bits | 4; i = i + 1 }
+                else if pc == 119 { bits = bits | 2; i = i + 1 }
+                else if pc == 120 { bits = bits | 1; i = i + 1 }
+                else if pc == 88 {
+                    if is_dir or (current_mode & 73) != 0 {
+                        bits = bits | 1
+                    }
+                    i = i + 1
+                } else if pc == 115 {
+                    if (who & 1) != 0 { bits = bits | 2048 }
+                    if (who & 2) != 0 { bits = bits | 1024 }
+                    i = i + 1
+                } else if pc == 116 {
+                    bits = bits | 512
+                    i = i + 1
+                } else {
+                    break
+                }
+            }
+            let mut mask = 0
+            let mut apply = 0
+            if (who & 1) != 0 {
+                mask = mask | 448
+                apply = apply | ((bits & 7) << 6)
+            }
+            if (who & 2) != 0 {
+                mask = mask | 56
+                apply = apply | ((bits & 7) << 3)
+            }
+            if (who & 4) != 0 {
+                mask = mask | 7
+                apply = apply | (bits & 7)
+            }
+            if op == 43 { // '+'
+                mode = mode | apply
+                if (bits & 512) != 0 { mode = mode | 512 }
+                if (bits & 1024) != 0 { mode = mode | 1024 }
+                if (bits & 2048) != 0 { mode = mode | 2048 }
+            } else if op == 45 { // '-'
+                mode = mode & (4095 ^ apply)
+                if (bits & 512) != 0 { mode = mode & (4095 ^ 512) }
+                if (bits & 1024) != 0 { mode = mode & (4095 ^ 1024) }
+                if (bits & 2048) != 0 { mode = mode & (4095 ^ 2048) }
+            } else { // '='
+                mode = (mode & (4095 ^ mask)) | apply
+                if (who & 1) != 0 { mode = (mode & (4095 ^ 2048)) | (bits & 2048) }
+                if (who & 2) != 0 { mode = (mode & (4095 ^ 1024)) | (bits & 1024) }
+                if (who & 4) != 0 { mode = (mode & (4095 ^ 512)) | (bits & 512) }
+            }
+        }
+        if !any_op { return Err(-22) }
+        if i < n {
+            if str_byte_at(spec, i) != 44 { return Err(-22) }
+            i = i + 1
+        }
+    }
+    return Ok(mode)
+}
+
+// ---------- Human-readable byte size (ls -h) ----------
+
+fn gu_fmt_human_size(size: int, out: &mut [u8]) -> int {
+    let units = "BKMGTPE"
+    if size < 1024 {
+        return gu_fmt_int(size, out)
+    }
+    let mut val = size * 10
+    let mut u = 0
+    while val >= 10240 and u < 6 {
+        val = div_or(val + 512, 1024, 0)
+        u = u + 1
+    }
+    if val >= 10240 {
+        return gu_fmt_int(size, out)
+    }
+    let whole = div_or(val, 10, 0)
+    let frac = mod_or(val, 10, 0)
+    let mut pos = gu_fmt_int(whole, out)
+    if whole < 10 and frac != 0 and pos + 2 < len(out) {
+        out[pos] = u8(46)
+        out[pos + 1] = u8(48 + frac)
+        pos = pos + 2
+    }
+    if pos < len(out) {
+        out[pos] = u8(str_byte_at(units, u) & 255)
+        pos = pos + 1
+    }
+    return pos
+}
+
+// ---------- Epoch seconds -> civil UTC date/time (ls -l) ----------
+
+struct GuDateTime {
+    year: int,
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+    second: int,
+}
+
+fn gu_epoch_to_utc(epoch: int) -> GuDateTime {
+    // Howard Hinnant's civil_from_days algorithm (pure integer math)
+    let mut z = div_or(epoch, 86400, 0)
+    let mut tod = mod_or(epoch, 86400, 0)
+    if tod < 0 {
+        tod = tod + 86400
+        z = z - 1
+    }
+    let hour = div_or(tod, 3600, 0)
+    let rem = mod_or(tod, 3600, 0)
+    let minute = div_or(rem, 60, 0)
+    let second = mod_or(rem, 60, 0)
+    let z2 = z + 719468
+    let era = div_or(if z2 >= 0 { z2 } else { z2 - 146096 }, 146097, 0)
+    let doe = z2 - era * 146097
+    let yoe = div_or(doe - div_or(doe, 1460, 0) + div_or(doe, 36524, 0) - div_or(doe, 146096, 0), 365, 0)
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + div_or(yoe, 4, 0) - div_or(yoe, 100, 0))
+    let mp = div_or(5 * doy + 2, 153, 0)
+    let d = doy - div_or(153 * mp + 2, 5, 0) + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let y = y0 + (if m <= 2 { 1 } else { 0 })
+    return new GuDateTime { year: y, month: m, day: d, hour: hour, minute: minute, second: second }
+}
+
+fn gu_month_abbr(m: int) -> str {
+    if m == 1 { return "Jan" }
+    if m == 2 { return "Feb" }
+    if m == 3 { return "Mar" }
+    if m == 4 { return "Apr" }
+    if m == 5 { return "May" }
+    if m == 6 { return "Jun" }
+    if m == 7 { return "Jul" }
+    if m == 8 { return "Aug" }
+    if m == 9 { return "Sep" }
+    if m == 10 { return "Oct" }
+    if m == 11 { return "Nov" }
+    return "Dec"
+}

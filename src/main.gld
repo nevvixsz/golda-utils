@@ -1,0 +1,218 @@
+// golda-utils: single BusyBox-style multicall coreutils binary written in Golda.
+// Supports both invocation modes:
+//   1. Symlink / hardlink mode:  ln -s golda-utils ls && ./ls -la
+//   2. Subcommand mode:          ./golda-utils ls -la
+// Built-in multicall options:
+//   --help, --version, --list, --list-full, --install [-s] <DIR>
+
+import "common.gld"
+import "buf.gld"
+import "cmds/trivial.gld"
+import "cmds/text_basic.gld"
+import "cmds/text_proc.gld"
+import "cmds/fs_ops.gld"
+import "cmds/fs_info.gld"
+
+const GU_APPLET_COUNT: int = 36
+
+fn gu_applet_name(idx: int) -> str {
+    if idx == 0 { return "basename" }
+    if idx == 1 { return "cat" }
+    if idx == 2 { return "chmod" }
+    if idx == 3 { return "cksum" }
+    if idx == 4 { return "cp" }
+    if idx == 5 { return "cut" }
+    if idx == 6 { return "dirname" }
+    if idx == 7 { return "echo" }
+    if idx == 8 { return "false" }
+    if idx == 9 { return "head" }
+    if idx == 10 { return "id" }
+    if idx == 11 { return "ln" }
+    if idx == 12 { return "ls" }
+    if idx == 13 { return "mkdir" }
+    if idx == 14 { return "mv" }
+    if idx == 15 { return "nl" }
+    if idx == 16 { return "printenv" }
+    if idx == 17 { return "pwd" }
+    if idx == 18 { return "readlink" }
+    if idx == 19 { return "rm" }
+    if idx == 20 { return "rmdir" }
+    if idx == 21 { return "seq" }
+    if idx == 22 { return "sleep" }
+    if idx == 23 { return "sort" }
+    if idx == 24 { return "stat" }
+    if idx == 25 { return "tac" }
+    if idx == 26 { return "tail" }
+    if idx == 27 { return "tee" }
+    if idx == 28 { return "tr" }
+    if idx == 29 { return "true" }
+    if idx == 30 { return "truncate" }
+    if idx == 31 { return "uname" }
+    if idx == 32 { return "uniq" }
+    if idx == 33 { return "wc" }
+    if idx == 34 { return "whoami" }
+    if idx == 35 { return "yes" }
+    return ""
+}
+
+fn gu_dispatch(name: str, arg_start: int, argc: int) -> int {
+    if str_eq(name, "basename") { return cmd_basename(arg_start, argc) }
+    if str_eq(name, "cat") { return cmd_cat(arg_start, argc) }
+    if str_eq(name, "chmod") { return cmd_chmod(arg_start, argc) }
+    if str_eq(name, "cksum") { return cmd_cksum(arg_start, argc) }
+    if str_eq(name, "cp") { return cmd_cp(arg_start, argc) }
+    if str_eq(name, "cut") { return cmd_cut(arg_start, argc) }
+    if str_eq(name, "dirname") { return cmd_dirname(arg_start, argc) }
+    if str_eq(name, "echo") { return cmd_echo(arg_start, argc) }
+    if str_eq(name, "false") { return cmd_false(arg_start, argc) }
+    if str_eq(name, "head") { return cmd_head(arg_start, argc) }
+    if str_eq(name, "id") { return cmd_id(arg_start, argc) }
+    if str_eq(name, "ln") { return cmd_ln(arg_start, argc) }
+    if str_eq(name, "ls") { return cmd_ls(arg_start, argc) }
+    if str_eq(name, "mkdir") { return cmd_mkdir(arg_start, argc) }
+    if str_eq(name, "mv") { return cmd_mv(arg_start, argc) }
+    if str_eq(name, "nl") { return cmd_nl(arg_start, argc) }
+    if str_eq(name, "printenv") { return cmd_printenv(arg_start, argc) }
+    if str_eq(name, "pwd") { return cmd_pwd(arg_start, argc) }
+    if str_eq(name, "readlink") { return cmd_readlink(arg_start, argc) }
+    if str_eq(name, "rm") { return cmd_rm(arg_start, argc) }
+    if str_eq(name, "rmdir") { return cmd_rmdir(arg_start, argc) }
+    if str_eq(name, "seq") { return cmd_seq(arg_start, argc) }
+    if str_eq(name, "sleep") { return cmd_sleep(arg_start, argc) }
+    if str_eq(name, "sort") { return cmd_sort(arg_start, argc) }
+    if str_eq(name, "stat") { return cmd_stat(arg_start, argc) }
+    if str_eq(name, "tac") { return cmd_tac(arg_start, argc) }
+    if str_eq(name, "tail") { return cmd_tail(arg_start, argc) }
+    if str_eq(name, "tee") { return cmd_tee(arg_start, argc) }
+    if str_eq(name, "tr") { return cmd_tr(arg_start, argc) }
+    if str_eq(name, "true") { return cmd_true(arg_start, argc) }
+    if str_eq(name, "truncate") { return cmd_truncate(arg_start, argc) }
+    if str_eq(name, "uname") { return cmd_uname(arg_start, argc) }
+    if str_eq(name, "uniq") { return cmd_uniq(arg_start, argc) }
+    if str_eq(name, "wc") { return cmd_wc(arg_start, argc) }
+    if str_eq(name, "whoami") { return cmd_whoami(arg_start, argc) }
+    if str_eq(name, "yes") { return cmd_yes(arg_start, argc) }
+    return -1
+}
+
+fn gu_print_help() {
+    let _1 = gu_write_str(1, GU_VERSION)
+    let _2 = gu_write_str(1, "Multi-call GNU-style coreutils binary built with Golda.\n\n")
+    let _3 = gu_write_str(1, "Usage: golda-utils [function [arguments]...]\n")
+    let _4 = gu_write_str(1, "   or: golda-utils --list | --list-full | --version | --help\n")
+    let _5 = gu_write_str(1, "   or: golda-utils --install [-s] [DIR]\n")
+    let _6 = gu_write_str(1, "   or: function [arguments]...\n\nCurrently defined functions:\n\t")
+    for k in 0..GU_APPLET_COUNT {
+        if k > 0 {
+            if mod_or(k, 8, 0) == 0 {
+                let _nl = gu_write_str(1, ",\n\t")
+            } else {
+                let _sp = gu_write_str(1, ", ")
+            }
+        }
+        let _nm = gu_write_str(1, gu_applet_name(k))
+    }
+    let _end = gu_write_byte(1, 10)
+}
+
+fn gu_install_links(target_bin: str, dir: str, use_symlink: bool) -> int {
+    let mut tb: [u8; 4096] = [u8(0); 4096]
+    let mut db: [u8; 4096] = [u8(0); 4096]
+    let mut nb: [u8; 256] = [u8(0); 256]
+    let mut lb: [u8; 4096] = [u8(0); 4096]
+    let mut self_path: [u8; 4096] = [u8(0); 4096]
+    let tbv: &mut [u8] = &mut tb
+    let spv: &mut [u8] = &mut self_path
+    // Resolve /proc/self/exe when available so symlinks stay valid from any directory
+    let mut tlen = host_readlink("/proc/self/exe", spv, -100)
+    if tlen > 0 {
+        for k in 0..tlen { if k < 4096 { tbv[k] = spv[k] } }
+    } else {
+        tlen = gu_str_copy_to(target_bin, tbv)
+    }
+    let dlen = gu_str_copy_to(dir, &mut db)
+    if dlen <= 0 {
+        gu_err_msg("golda-utils", "invalid install directory")
+        return 1
+    }
+    let mut status = 0
+    for k in 0..GU_APPLET_COUNT {
+        let nm = gu_applet_name(k)
+        let nlen = gu_str_copy_to(nm, &mut nb)
+        let llen = gu_path_join(&db, dlen, &nb, nlen, &mut lb)
+        if llen < 0 {
+            status = 1
+            continue
+        }
+        let _u = gu_remove_slice(&lb, llen, false)
+        let r = if use_symlink {
+            gu_symlink_slice(tbv, tlen, &lb, llen)
+        } else {
+            gu_link_slice(tbv, tlen, &lb, llen, false)
+        }
+        if r < 0 {
+            gu_err_path_bytes("golda-utils", &lb, llen, r)
+            status = 1
+        }
+    }
+    return status
+}
+
+fn main() -> int {
+    let argc = host_arg_count()
+    let argv0 = if argc > 0 { host_arg_at(0) } else { "golda-utils" }
+    let base0 = gu_basename_str(argv0)
+
+    // 1. BusyBox argv[0] symlink/hardlink dispatch
+    let direct_rc = gu_dispatch(base0, 1, argc)
+    if direct_rc >= 0 {
+        return direct_rc
+    }
+
+    // 2. Multicall invocation via golda-utils
+    if argc <= 1 {
+        gu_print_help()
+        return 0
+    }
+    let first = host_arg_at(1)
+    if str_eq(first, "--help") or str_eq(first, "-h") {
+        gu_print_help()
+        return 0
+    }
+    if str_eq(first, "--version") or str_eq(first, "-V") {
+        let _w = gu_write_str(1, GU_VERSION)
+        return 0
+    }
+    if str_eq(first, "--list") {
+        for k in 0..GU_APPLET_COUNT {
+            let _w = gu_write_str_nl(1, gu_applet_name(k))
+        }
+        return 0
+    }
+    if str_eq(first, "--list-full") {
+        for k in 0..GU_APPLET_COUNT {
+            let _1 = gu_write_str(1, "bin/")
+            let _2 = gu_write_str_nl(1, gu_applet_name(k))
+        }
+        return 0
+    }
+    if str_eq(first, "--install") {
+        let mut use_symlink = false
+        let mut dir_idx = 2
+        if argc > 2 and str_eq(host_arg_at(2), "-s") {
+            use_symlink = true
+            dir_idx = 3
+        }
+        let dir = if dir_idx < argc { host_arg_at(dir_idx) } else { "/usr/local/bin" }
+        return gu_install_links(argv0, dir, use_symlink)
+    }
+
+    let sub_rc = gu_dispatch(first, 2, argc)
+    if sub_rc >= 0 {
+        return sub_rc
+    }
+
+    let _1 = gu_write_str(2, first)
+    let _2 = gu_write_str_nl(2, ": applet not found")
+    return 127
+}

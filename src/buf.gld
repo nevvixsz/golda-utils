@@ -1,0 +1,104 @@
+// Packed dynamic byte buffer helpers built on linear OwnedBuf (8 bytes/word).
+// Design notes for Golda's linear-resource checker:
+//   - OwnedBuf is NEVER stored inside a struct.
+//   - `gu_pbuf_grow` consumes the old OwnedBuf and returns the new OwnedBuf.
+//   - Read/write helpers operate on borrowed `&[int]` / `&mut [int]` views from
+//     `slice_from_buf(buf, buf_len(buf))` so ownership is never moved.
+
+fn gu_pbuf_grow(buf: OwnedBuf, min_words: int) -> OwnedBuf {
+    let cur = buf_len(buf)
+    if min_words <= cur { return buf }
+    let mut next_cap = cur * 2
+    if next_cap < min_words { next_cap = min_words }
+    if next_cap < 1 { next_cap = 1 }
+    let nb = alloc_buf(next_cap)
+    buf_copy(nb, 0, buf, 0, cur)
+    free_buf(buf)
+    return nb
+}
+
+fn gu_words_get_byte(words: &[int], idx: int) -> int {
+    if idx < 0 { return 0 }
+    let wi = idx >> 3
+    if wi < 0 or wi >= len(words) { return 0 }
+    let sh = (idx & 7) << 3
+    return (words[wi] >> sh) & 255
+}
+
+fn gu_words_set_byte(words: &mut [int], idx: int, val: int) {
+    if idx < 0 { return }
+    let wi = idx >> 3
+    if wi < 0 or wi >= len(words) { return }
+    let sh = (idx & 7) << 3
+    let oldw = words[wi]
+    let mask = 255 << sh
+    words[wi] = (oldw & (-1 ^ mask)) | ((val & 255) << sh)
+}
+
+fn gu_words_write_range(fd: int, words: &[int], start: int, count: int) -> int {
+    if count <= 0 { return 0 }
+    let mut tmp: [u8; 8192] = [u8(0); 8192]
+    let tv: &mut [u8] = &mut tmp
+    let mut done = 0
+    while done < count {
+        let mut chunk = count - done
+        if chunk > 8192 { chunk = 8192 }
+        for i in 0..chunk {
+            let b = gu_words_get_byte(words, start + done + i)
+            tv[clamp(i, 0, 8191)] = u8(b & 255)
+        }
+        let r = gu_write_all(fd, tv, 0, chunk)
+        if r < 0 { return r }
+        done = done + chunk
+    }
+    return 0
+}
+
+fn gu_words_cmp_range(words: &[int], a_off: int, a_len: int, b_off: int, b_len: int, fold_case: bool) -> int {
+    let mut lim = a_len
+    if b_len < lim { lim = b_len }
+    for i in 0..lim {
+        let mut ca = gu_words_get_byte(words, a_off + i)
+        let mut cb = gu_words_get_byte(words, b_off + i)
+        if fold_case {
+            ca = gu_to_upper(ca)
+            cb = gu_to_upper(cb)
+        }
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+    }
+    if a_len < b_len { return -1 }
+    if a_len > b_len { return 1 }
+    return 0
+}
+
+fn gu_pbuf_read_fd(fd: int, buf: OwnedBuf, start_used: int, out_len: &mut [int]) -> OwnedBuf {
+    let mut b = buf
+    let mut cap_words = buf_len(b)
+    let mut used = start_used
+    let mut rbuf: [u8; 16384] = [u8(0); 16384]
+    let rv: &mut [u8] = &mut rbuf
+    let mut running = true
+    while running {
+        let n = host_read(fd, rv, 0, 16384)
+        if n < 0 {
+            if len(out_len) > 1 { out_len[1] = n }
+            running = false
+        } else if n == 0 {
+            running = false
+        } else {
+            let need_words = div_or(used + n + 7, 8, 1)
+            if need_words > cap_words {
+                b = gu_pbuf_grow(b, need_words)
+                cap_words = buf_len(b)
+            }
+            let wv: &mut [int] = slice_from_buf(b, cap_words)
+            for i in 0..n {
+                gu_words_set_byte(wv, used + i, i64(rv[i]))
+            }
+            used = used + n
+        }
+    }
+    if len(out_len) > 0 { out_len[0] = used }
+    return b
+}
