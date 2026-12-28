@@ -291,7 +291,7 @@ fn cmd_head_fd(fd: int, byte_mode: bool, count: int, from_end: bool, delim: int,
     // Negative count: emit all except the last `count` lines or bytes.
     let mut meta: [int; 2] = [0, 0]
     let mv: &mut [int] = &mut meta
-    let b = gu_pbuf_read_fd(fd, alloc_buf(512), 0, mv)
+    let mut b = gu_pbuf_read_fd(fd, alloc_buf(512), 0, mv)
     let used = mv[0]
     let rerr = mv[1]
     if rerr < 0 {
@@ -299,47 +299,91 @@ fn cmd_head_fd(fd: int, byte_mode: bool, count: int, from_end: bool, delim: int,
         gu_err_path("head", label, rerr)
         return 1
     }
-    let wv: &[int] = slice_from_buf(b, buf_len(b))
     let mut emit_end = used
-    if byte_mode {
-        emit_end = used - count
-        if emit_end < 0 { emit_end = 0 }
-    } else {
-        // GNU head -n -K: skip last K complete/partial lines.
-        let mut lines_left = count
-        let mut idx = used - 1
-        if idx >= 0 and gu_words_get_byte(wv, idx) == delim {
-            idx = idx - 1
-        }
-        emit_end = 0
-        while idx >= 0 {
-            if gu_words_get_byte(wv, idx) == delim {
-                lines_left = lines_left - 1
-                if lines_left == 0 {
-                    emit_end = idx + 1
-                    break
-                }
+    {
+        let wv: &[int] = slice_from_buf(b, buf_len(b))
+        if byte_mode {
+            emit_end = used - count
+            if emit_end < 0 { emit_end = 0 }
+        } else {
+            // GNU head -n -K: skip last K complete/partial lines.
+            let mut lines_left = count
+            let mut idx = used - 1
+            if idx >= 0 and gu_words_get_byte(wv, idx) == delim {
+                idx = idx - 1
             }
-            idx = idx - 1
+            emit_end = 0
+            while idx >= 0 {
+                if gu_words_get_byte(wv, idx) == delim {
+                    lines_left = lines_left - 1
+                    if lines_left == 0 {
+                        emit_end = idx + 1
+                        break
+                    }
+                }
+                idx = idx - 1
+            }
         }
     }
-    let wr = gu_words_write_range(1, wv, 0, emit_end)
+    b = gu_pbuf_write_range_b(b, 1, 0, emit_end, mv)
+    let wr = mv[0]
     free_buf(b)
     if wr < 0 { return 1 }
     return 0
 }
 
-fn cmd_head(arg_start: int, argc: int) -> int {
+struct HtEqRes {
+    code: int,
+    byte_mode: int,
+    value: int,
+    from_end: int,
+}
+
+fn cmd_head_parse_long_eq(a: str) -> HtEqRes {
+    let mut found = -1
+    let mut val = 0
+    let mut fe = 0
+    match gu_long_opt_value(a, "--lines") {
+        Some(v) => {
+            let mut r = gu_parse_size(v)
+            let mut f = 0
+            if str_len(v) > 0 {
+                let f0 = str_byte_at(v, 0)
+                if f0 == 43 { r = gu_parse_size(str_slice(v, 1, str_len(v))) }
+                else if f0 == 45 { f = 1; r = gu_parse_size(str_slice(v, 1, str_len(v))) }
+            }
+            if !r.ok or r.value < 0 { gu_err_msg("head", "invalid number of lines"); return new HtEqRes { code: 1, byte_mode: 0, value: 0, from_end: 0 } }
+            found = 0; val = r.value; fe = f
+        },
+        None => {},
+    }
+    if found < 0 {
+        match gu_long_opt_value(a, "--bytes") {
+            Some(v) => {
+                let mut r = gu_parse_size(v)
+                let mut f = 0
+                if str_len(v) > 0 {
+                    let f0 = str_byte_at(v, 0)
+                    if f0 == 43 { r = gu_parse_size(str_slice(v, 1, str_len(v))) }
+                    else if f0 == 45 { f = 1; r = gu_parse_size(str_slice(v, 1, str_len(v))) }
+                }
+                if !r.ok or r.value < 0 { gu_err_msg("head", "invalid number of bytes"); return new HtEqRes { code: 1, byte_mode: 0, value: 0, from_end: 0 } }
+                found = 1; val = r.value; fe = f
+            },
+            None => {},
+        }
+    }
+    if found < 0 { return new HtEqRes { code: -1, byte_mode: 0, value: 0, from_end: 0 } }
+    return new HtEqRes { code: 0, byte_mode: found, value: val, from_end: fe }
+}
+
+fn cmd_head_parse(arg_start: int, argc: int, out: &mut [int]) -> int {
     let mut byte_mode = false
     let mut count = 10
     let mut from_end = false
     let mut quiet = false
     let mut verbose = false
     let mut zero = false
-    let mut plus_arr: [int; 1] = [0]
-    let mut minus_arr: [int; 1] = [0]
-    let pv: &mut [int] = &mut plus_arr
-    let mv: &mut [int] = &mut minus_arr
     let mut i = arg_start
     let mut end_opts = false
     while i < argc and !end_opts {
@@ -356,35 +400,24 @@ fn cmd_head(arg_start: int, argc: int) -> int {
         else if str_eq(a, "--lines") or str_eq(a, "--bytes") {
             if i + 1 >= argc { gu_err_long_req_arg("head", a); return 1 }
             let is_bytes = str_eq(a, "--bytes")
-            let r = cmd_ht_parse_count(host_arg_at(i + 1), pv, mv)
+            let raw = host_arg_at(i + 1)
+            let mut r = gu_parse_size(raw)
+            from_end = false
+            if str_len(raw) > 0 {
+                let f0 = str_byte_at(raw, 0)
+                if f0 == 43 { r = gu_parse_size(str_slice(raw, 1, str_len(raw))) }
+                else if f0 == 45 { from_end = true; r = gu_parse_size(str_slice(raw, 1, str_len(raw))) }
+            }
             if !r.ok or r.value < 0 { gu_err_msg("head", "invalid number"); return 1 }
             byte_mode = is_bytes
             count = r.value
-            from_end = mv[0] != 0
             i = i + 2
         } else {
-            let ol = gu_long_opt_value(a, "--lines")
-            let ob = gu_long_opt_value(a, "--bytes")
-            let mut handled = false
-            match ol {
-                Some(v) => {
-                    let r = cmd_ht_parse_count(v, pv, mv)
-                    if !r.ok or r.value < 0 { gu_err_msg("head", "invalid number of lines"); return 1 }
-                    byte_mode = false; count = r.value; from_end = mv[0] != 0; i = i + 1; handled = true
-                },
-                None => {},
+            let lr = cmd_head_parse_long_eq(a)
+            if lr.code == 0 {
+                byte_mode = lr.byte_mode != 0; count = lr.value; from_end = lr.from_end != 0; i = i + 1; continue
             }
-            if !handled {
-                match ob {
-                    Some(v) => {
-                        let r = cmd_ht_parse_count(v, pv, mv)
-                        if !r.ok or r.value < 0 { gu_err_msg("head", "invalid number of bytes"); return 1 }
-                        byte_mode = true; count = r.value; from_end = mv[0] != 0; i = i + 1; handled = true
-                    },
-                    None => {},
-                }
-            }
-            if handled { continue }
+            if lr.code == 1 { return 1 }
             if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
                 let first_c = str_byte_at(a, 1)
                 if gu_is_digit(first_c) {
@@ -408,11 +441,16 @@ fn cmd_head(arg_start: int, argc: int) -> int {
                                 i = i + 1
                                 val = host_arg_at(i)
                             }
-                            let r = cmd_ht_parse_count(val, pv, mv)
+                            let mut r = gu_parse_size(val)
+                            from_end = false
+                            if str_len(val) > 0 {
+                                let f0 = str_byte_at(val, 0)
+                                if f0 == 43 { r = gu_parse_size(str_slice(val, 1, str_len(val))) }
+                                else if f0 == 45 { from_end = true; r = gu_parse_size(str_slice(val, 1, str_len(val))) }
+                            }
                             if !r.ok or r.value < 0 { gu_err_msg("head", "invalid count"); return 1 }
                             byte_mode = (c == 99)
                             count = r.value
-                            from_end = mv[0] != 0
                             break
                         } else { gu_err_invalid_opt("head", c); return 1 }
                     }
@@ -423,14 +461,23 @@ fn cmd_head(arg_start: int, argc: int) -> int {
             } else { break }
         }
     }
-    let delim = if zero { 0 } else { 10 }
-    let nfiles = argc - i
-    let mut show_hdr = nfiles > 1
-    if verbose { show_hdr = true } else if quiet { show_hdr = false }
+    out[0] = i
+    out[1] = count
+    out[2] = if byte_mode { 1 } else { 0 }
+    out[3] = if from_end { 1 } else { 0 }
+    out[4] = if quiet { 1 } else { 0 }
+    out[5] = if verbose { 1 } else { 0 }
+    out[6] = if zero { 1 } else { 0 }
+    return -1
+}
+
+fn cmd_head_files(start_i: int, argc: int, byte_mode: bool, count: int, from_end: bool, delim: int, show_hdr: bool) -> int {
+    let nfiles = argc - start_i
     if nfiles == 0 {
         if show_hdr { let _w = gu_write_str(1, "==> standard input <==\n") }
         return cmd_head_fd(0, byte_mode, count, from_end, delim, "-")
     }
+    let mut i = start_i
     let mut status = 0
     let mut first = true
     while i < argc {
@@ -456,7 +503,17 @@ fn cmd_head(arg_start: int, argc: int) -> int {
     return status
 }
 
-// ---------- tail ----------
+fn cmd_head(arg_start: int, argc: int) -> int {
+    let mut out_arr: [int; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let ov: &mut [int] = &mut out_arr
+    let st = cmd_head_parse(arg_start, argc, ov)
+    if st >= 0 { return st }
+    let delim = if ov[6] != 0 { 0 } else { 10 }
+    let nfiles = argc - ov[0]
+    let mut show_hdr = nfiles > 1
+    if ov[5] != 0 { show_hdr = true } else if ov[4] != 0 { show_hdr = false }
+    return cmd_head_files(ov[0], argc, ov[2] != 0, ov[1], ov[3] != 0, delim, show_hdr)
+}
 fn cmd_tail_fd(fd: int, byte_mode: bool, count: int, from_start: bool, delim: int, label: str) -> int {
     if from_start {
         // +NUM: skip (NUM - 1) lines/bytes (if NUM == 0, treat as +1)
@@ -499,7 +556,7 @@ fn cmd_tail_fd(fd: int, byte_mode: bool, count: int, from_start: bool, delim: in
     // Fast seek path for regular files in byte mode
     if byte_mode {
         let mut st: [u8; 144] = [u8(0); 144]
-        if host_fstat(fd, &mut st) >= 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_REG {
+        if host_fstat(fd, &mut st) >= 0 and (gu_stat_kind(gu_le_u32(&st, 24)) >= GU_FT_REG and gu_stat_kind(gu_le_u32(&st, 24)) <= GU_FT_REG) {
             let fsz = gu_le_i64(&st, 48)
             let start_pos = if fsz > count { fsz - count } else { 0 }
             if host_seek(fd, start_pos, 0) >= 0 {
@@ -509,7 +566,7 @@ fn cmd_tail_fd(fd: int, byte_mode: bool, count: int, from_start: bool, delim: in
     }
     let mut meta: [int; 2] = [0, 0]
     let mv: &mut [int] = &mut meta
-    let b = gu_pbuf_read_fd(fd, alloc_buf(512), 0, mv)
+    let mut b = gu_pbuf_read_fd(fd, alloc_buf(512), 0, mv)
     let used = mv[0]
     let rerr = mv[1]
     if rerr < 0 {
@@ -517,44 +574,81 @@ fn cmd_tail_fd(fd: int, byte_mode: bool, count: int, from_start: bool, delim: in
         gu_err_path("tail", label, rerr)
         return 1
     }
-    let wv: &[int] = slice_from_buf(b, buf_len(b))
     let mut start_off = 0
-    if byte_mode {
-        if used > count { start_off = used - count }
-    } else if used > 0 {
-        let mut lines_need = count
-        let mut idx = used - 1
-        if gu_words_get_byte(wv, idx) == delim {
-            idx = idx - 1
-        }
-        while idx >= 0 {
+    {
+        let wv: &[int] = slice_from_buf(b, buf_len(b))
+        if byte_mode {
+            if used > count { start_off = used - count }
+        } else if used > 0 {
+            let mut lines_need = count
+            let mut idx = used - 1
             if gu_words_get_byte(wv, idx) == delim {
-                lines_need = lines_need - 1
-                if lines_need == 0 {
-                    start_off = idx + 1
-                    break
-                }
+                idx = idx - 1
             }
-            idx = idx - 1
+            while idx >= 0 {
+                if gu_words_get_byte(wv, idx) == delim {
+                    lines_need = lines_need - 1
+                    if lines_need == 0 {
+                        start_off = idx + 1
+                        break
+                    }
+                }
+                idx = idx - 1
+            }
         }
     }
-    let wr = gu_words_write_range(1, wv, start_off, used - start_off)
+    b = gu_pbuf_write_range_b(b, 1, start_off, used - start_off, mv)
+    let wr = mv[0]
     free_buf(b)
     if wr < 0 { return 1 }
     return 0
 }
 
-fn cmd_tail(arg_start: int, argc: int) -> int {
+fn cmd_tail_parse_long_eq(a: str) -> HtEqRes {
+    let mut found = -1
+    let mut val = 0
+    let mut fs = 0
+    match gu_long_opt_value(a, "--lines") {
+        Some(v) => {
+            let mut r = gu_parse_size(v)
+            let mut f = 0
+            if str_len(v) > 0 {
+                let f0 = str_byte_at(v, 0)
+                if f0 == 43 { f = 1; r = gu_parse_size(str_slice(v, 1, str_len(v))) }
+                else if f0 == 45 { r = gu_parse_size(str_slice(v, 1, str_len(v))) }
+            }
+            if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number of lines"); return new HtEqRes { code: 1, byte_mode: 0, value: 0, from_end: 0 } }
+            found = 0; val = r.value; fs = f
+        },
+        None => {},
+    }
+    if found < 0 {
+        match gu_long_opt_value(a, "--bytes") {
+            Some(v) => {
+                let mut r = gu_parse_size(v)
+                let mut f = 0
+                if str_len(v) > 0 {
+                    let f0 = str_byte_at(v, 0)
+                    if f0 == 43 { f = 1; r = gu_parse_size(str_slice(v, 1, str_len(v))) }
+                    else if f0 == 45 { r = gu_parse_size(str_slice(v, 1, str_len(v))) }
+                }
+                if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number of bytes"); return new HtEqRes { code: 1, byte_mode: 0, value: 0, from_end: 0 } }
+                found = 1; val = r.value; fs = f
+            },
+            None => {},
+        }
+    }
+    if found < 0 { return new HtEqRes { code: -1, byte_mode: 0, value: 0, from_end: 0 } }
+    return new HtEqRes { code: 0, byte_mode: found, value: val, from_end: fs }
+}
+
+fn cmd_tail_parse(arg_start: int, argc: int, out: &mut [int]) -> int {
     let mut byte_mode = false
     let mut count = 10
     let mut from_start = false
     let mut quiet = false
     let mut verbose = false
     let mut zero = false
-    let mut plus_arr: [int; 1] = [0]
-    let mut minus_arr: [int; 1] = [0]
-    let pv: &mut [int] = &mut plus_arr
-    let mv: &mut [int] = &mut minus_arr
     let mut i = arg_start
     let mut end_opts = false
     while i < argc and !end_opts {
@@ -570,35 +664,24 @@ fn cmd_tail(arg_start: int, argc: int) -> int {
         else if str_eq(a, "--zero-terminated") { zero = true; i = i + 1 }
         else if str_eq(a, "--lines") or str_eq(a, "--bytes") {
             if i + 1 >= argc { gu_err_long_req_arg("tail", a); return 1 }
-            let r = cmd_ht_parse_count(host_arg_at(i + 1), pv, mv)
+            let raw = host_arg_at(i + 1)
+            let mut r = gu_parse_size(raw)
+            from_start = false
+            if str_len(raw) > 0 {
+                let f0 = str_byte_at(raw, 0)
+                if f0 == 43 { from_start = true; r = gu_parse_size(str_slice(raw, 1, str_len(raw))) }
+                else if f0 == 45 { r = gu_parse_size(str_slice(raw, 1, str_len(raw))) }
+            }
             if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number"); return 1 }
             byte_mode = str_eq(a, "--bytes")
             count = r.value
-            from_start = pv[0] != 0
             i = i + 2
         } else {
-            let ol = gu_long_opt_value(a, "--lines")
-            let ob = gu_long_opt_value(a, "--bytes")
-            let mut handled = false
-            match ol {
-                Some(v) => {
-                    let r = cmd_ht_parse_count(v, pv, mv)
-                    if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number of lines"); return 1 }
-                    byte_mode = false; count = r.value; from_start = pv[0] != 0; i = i + 1; handled = true
-                },
-                None => {},
+            let lr = cmd_tail_parse_long_eq(a)
+            if lr.code == 0 {
+                byte_mode = lr.byte_mode != 0; count = lr.value; from_start = lr.from_end != 0; i = i + 1; continue
             }
-            if !handled {
-                match ob {
-                    Some(v) => {
-                        let r = cmd_ht_parse_count(v, pv, mv)
-                        if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number of bytes"); return 1 }
-                        byte_mode = true; count = r.value; from_start = pv[0] != 0; i = i + 1; handled = true
-                    },
-                    None => {},
-                }
-            }
-            if handled { continue }
+            if lr.code == 1 { return 1 }
             if str_len(a) >= 2 and str_byte_at(a, 0) == 43 {
                 let r = gu_parse_size(str_slice(a, 1, str_len(a)))
                 if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid number of lines"); return 1 }
@@ -625,11 +708,16 @@ fn cmd_tail(arg_start: int, argc: int) -> int {
                                 i = i + 1
                                 val = host_arg_at(i)
                             }
-                            let r = cmd_ht_parse_count(val, pv, mv)
+                            let mut r = gu_parse_size(val)
+                            from_start = false
+                            if str_len(val) > 0 {
+                                let f0 = str_byte_at(val, 0)
+                                if f0 == 43 { from_start = true; r = gu_parse_size(str_slice(val, 1, str_len(val))) }
+                                else if f0 == 45 { r = gu_parse_size(str_slice(val, 1, str_len(val))) }
+                            }
                             if !r.ok or r.value < 0 { gu_err_msg("tail", "invalid count"); return 1 }
                             byte_mode = (c == 99)
                             count = r.value
-                            from_start = pv[0] != 0
                             break
                         } else { gu_err_invalid_opt("tail", c); return 1 }
                     }
@@ -640,14 +728,23 @@ fn cmd_tail(arg_start: int, argc: int) -> int {
             } else { break }
         }
     }
-    let delim = if zero { 0 } else { 10 }
-    let nfiles = argc - i
-    let mut show_hdr = nfiles > 1
-    if verbose { show_hdr = true } else if quiet { show_hdr = false }
+    out[0] = i
+    out[1] = count
+    out[2] = if byte_mode { 1 } else { 0 }
+    out[3] = if from_start { 1 } else { 0 }
+    out[4] = if quiet { 1 } else { 0 }
+    out[5] = if verbose { 1 } else { 0 }
+    out[6] = if zero { 1 } else { 0 }
+    return -1
+}
+
+fn cmd_tail_files(start_i: int, argc: int, byte_mode: bool, count: int, from_start: bool, delim: int, show_hdr: bool) -> int {
+    let nfiles = argc - start_i
     if nfiles == 0 {
         if show_hdr { let _w = gu_write_str(1, "==> standard input <==\n") }
         return cmd_tail_fd(0, byte_mode, count, from_start, delim, "-")
     }
+    let mut i = start_i
     let mut status = 0
     let mut first = true
     while i < argc {
@@ -673,7 +770,17 @@ fn cmd_tail(arg_start: int, argc: int) -> int {
     return status
 }
 
-// ---------- wc ----------
+fn cmd_tail(arg_start: int, argc: int) -> int {
+    let mut out_arr: [int; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let ov: &mut [int] = &mut out_arr
+    let st = cmd_tail_parse(arg_start, argc, ov)
+    if st >= 0 { return st }
+    let delim = if ov[6] != 0 { 0 } else { 10 }
+    let nfiles = argc - ov[0]
+    let mut show_hdr = nfiles > 1
+    if ov[5] != 0 { show_hdr = true } else if ov[4] != 0 { show_hdr = false }
+    return cmd_tail_files(ov[0], argc, ov[2] != 0, ov[1], ov[3] != 0, delim, show_hdr)
+}
 fn cmd_wc_count_fd(fd: int, counts: &mut [int], label: str) -> int {
     // counts: [lines, words, bytes, chars, max_line_len]
     let mut buf: [u8; 16384] = [u8(0); 16384]
@@ -1353,6 +1460,11 @@ fn cmd_seq(arg_start: int, argc: int) -> int {
             }
         }
     }
+    let mut sep_buf: [u8; 256] = [u8(0); 256]
+    let sepv: &mut [u8] = &mut sep_buf
+    let mut sep_len = str_len(sep)
+    if sep_len > 256 { sep_len = 256 }
+    for k in 0..sep_len { sepv[k] = u8(str_byte_at(sep, k) & 255) }
     let rem = argc - i
     if rem == 0 { gu_err_msg("seq", "missing operand"); return 1 }
     if rem > 3 { gu_err_msg("seq", "extra operand"); return 1 }
@@ -1397,7 +1509,7 @@ fn cmd_seq(arg_start: int, argc: int) -> int {
         if v_incr > 0 and cur > v_last { break }
         if v_incr < 0 and cur < v_last { break }
         if !first_out {
-            if gu_write_str(1, sep) < 0 { return 1 }
+            if gu_write_all(1, sepv, 0, sep_len) < 0 { return 1 }
         }
         first_out = false
         let n = cmd_seq_fmt(cur, prec, width, ov)

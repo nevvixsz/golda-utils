@@ -58,7 +58,7 @@ fn cmd_mkdir_one(path: str, parents: bool, mode: int, verbose: bool) -> int {
     return 0
 }
 
-fn cmd_mkdir(arg_start: int, argc: int) -> int {
+fn cmd_mkdir_parse(arg_start: int, argc: int, oout: &mut [int]) -> int {
     let mut parents = false
     let mut verbose = false
     let mut mode = 511 // 0777 (subject to process umask)
@@ -91,7 +91,7 @@ fn cmd_mkdir(arg_start: int, argc: int) -> int {
             let om = gu_long_opt_value(a, "--mode")
             match om {
                 Some(v) => {
-                    match gu_parse_mode(v, 511, true) {
+                    match gu_parse_mode(str_slice(a, 7, str_len(a)), 511, true) {
                         Ok(m) => {
                             if m > 511 {
                                 gu_err_msg("mkdir", "modes above 0777 (suid/sgid/sticky) are unsupported by Golda host_mkdir")
@@ -141,6 +141,22 @@ fn cmd_mkdir(arg_start: int, argc: int) -> int {
             }
         }
     }
+    oout[0] = if parents { 1 } else { 0 }
+    oout[1] = if verbose { 1 } else { 0 }
+    oout[2] = mode
+    oout[3] = i
+    return 0 - 1
+}
+
+fn cmd_mkdir(arg_start: int, argc: int) -> int {
+    let mut oout_arr: [int; 4] = [0, 0, 0, 0]
+    let oov: &mut [int] = &mut oout_arr
+    let pst = cmd_mkdir_parse(arg_start, argc, oov)
+    if pst >= 0 { return pst }
+    let parents = oov[0] != 0
+    let verbose = oov[1] != 0
+    let mode = oov[2]
+    let mut i = oov[3]
     if i >= argc { gu_err_msg("mkdir", "missing operand"); return 1 }
     let mut status = 0
     while i < argc {
@@ -150,7 +166,6 @@ fn cmd_mkdir(arg_start: int, argc: int) -> int {
     return status
 }
 
-// ---------- rmdir ----------
 fn cmd_rmdir_one(path: str, parents: bool, ignore_nonempty: bool, verbose: bool) -> int {
     let mut pb: [u8; 4096] = [u8(0); 4096]
     let pv: &mut [u8] = &mut pb
@@ -221,6 +236,78 @@ fn cmd_rmdir(arg_start: int, argc: int) -> int {
 }
 
 // ---------- rm ----------
+struct RmNames {
+    buf: OwnedBuf,
+    nbytes: int,
+    nents: int,
+    code: int,
+}
+
+fn cmd_rm_collect(path: &[u8], plen: int) -> RmNames {
+    let dfd = gu_open_dir_slice(path, plen)
+    if dfd < 0 {
+        gu_err_path_bytes("rm", path, plen, dfd)
+        return new RmNames { buf: alloc_buf(1), nbytes: 0, nents: 0, code: 2 }
+    }
+    let mut dbuf: [u8; 32768] = [u8(0); 32768]
+    let dv: &mut [u8] = &mut dbuf
+    let mut names = alloc_buf(512)
+    let mut nbytes = 0
+    let mut ncap_w = 512
+    let mut nents = 0
+    let mut reading = true
+    let mut code = 0
+    while reading {
+        let rn = host_read_dir(dfd, dv)
+        if rn < 0 {
+            gu_err_path_bytes("rm", path, plen, rn)
+            code = 1
+            reading = false
+        } else if rn == 0 {
+            reading = false
+        } else {
+            let mut at = 0
+            while at < rn {
+                match gu_parse_dirent(dv, at, rn) {
+                    Err(_) => { reading = false; break },
+                    Ok(ent) => {
+                        if !gu_is_dot_or_dotdot(dv, ent.name_start, ent.name_end) {
+                            let elen = ent.name_end - ent.name_start
+                            let need_w = div_or(nbytes + elen + 1 + 7, 8, 1)
+                            if need_w > ncap_w {
+                                names = gu_pbuf_grow(names, need_w)
+                                ncap_w = buf_len(names)
+                            }
+                            let wv: &mut [int] = slice_from_buf(names, ncap_w)
+                            for k in 0..elen {
+                                {
+                                    let sidx = nbytes + k
+                                    let swi = sidx >> 3
+                                    let ssh = (sidx & 7) << 3
+                                    let cwi = clamp(swi, 0, 1000000000)
+                                    wv[cwi] = (wv[cwi] & (0 - 1 - (255 << ssh))) | ((i64(dv[ent.name_start + k]) & 255) << ssh)
+                                }
+                            }
+                            {
+                                let sidx = nbytes + elen
+                                let swi = sidx >> 3
+                                let ssh = (sidx & 7) << 3
+                                let cwi = clamp(swi, 0, 1000000000)
+                                wv[cwi] = wv[cwi] & (0 - 1 - (255 << ssh))
+                            }
+                            nbytes = nbytes + elen + 1
+                            nents = nents + 1
+                        }
+                        at = ent.next
+                    },
+                }
+            }
+        }
+    }
+    let _c = host_close(dfd)
+    return new RmNames { buf: names, nbytes: nbytes, nents: nents, code: code }
+}
+
 fn cmd_rm_slice(path: &[u8], plen: int, recursive: bool, force: bool, remove_dirs: bool, verbose: bool, depth: int) -> int {
     if depth > 64 {
         gu_err_path_bytes("rm", path, plen, -40)
@@ -269,67 +356,33 @@ fn cmd_rm_slice(path: &[u8], plen: int, recursive: bool, force: bool, remove_dir
     let mut iter_guard = 0
     while iter_guard < 4096 {
         iter_guard = iter_guard + 1
-        let dfd = gu_open_dir_slice(path, plen)
-        if dfd < 0 {
-            gu_err_path_bytes("rm", path, plen, dfd)
+        let sb = cmd_rm_collect(path, plen)
+        let sbuf = sb.buf
+        let snbytes = sb.nbytes
+        let snents = sb.nents
+        let scode = sb.code
+        if scode == 2 {
+            free_buf(sbuf)
             return 1
         }
-        let mut dbuf: [u8; 32768] = [u8(0); 32768]
-        let dv: &mut [u8] = &mut dbuf
-        let mut names = alloc_buf(512)
-        let mut nbytes = 0
-        let mut ncap_w = 512
-        let mut nents = 0
-        let mut reading = true
-        while reading {
-            let rn = host_read_dir(dfd, dv)
-            if rn < 0 {
-                gu_err_path_bytes("rm", path, plen, rn)
-                status = 1
-                reading = false
-            } else if rn == 0 {
-                reading = false
-            } else {
-                let mut at = 0
-                while at < rn {
-                    match gu_parse_dirent(dv, at, rn) {
-                        Err(_) => { reading = false; break },
-                        Ok(ent) => {
-                            if !gu_is_dot_or_dotdot(dv, ent.name_start, ent.name_end) {
-                                let elen = ent.name_end - ent.name_start
-                                let need_w = div_or(nbytes + elen + 1 + 7, 8, 1)
-                                if need_w > ncap_w {
-                                    names = gu_pbuf_grow(names, need_w)
-                                    ncap_w = buf_len(names)
-                                }
-                                let wv: &mut [int] = slice_from_buf(names, ncap_w)
-                                for k in 0..elen {
-                                    gu_words_set_byte(wv, nbytes + k, i64(dv[ent.name_start + k]))
-                                }
-                                gu_words_set_byte(wv, nbytes + elen, 0)
-                                nbytes = nbytes + elen + 1
-                                nents = nents + 1
-                            }
-                            at = ent.next
-                        },
-                    }
-                }
-            }
-        }
-        let _c = host_close(dfd)
-        if nents == 0 {
-            free_buf(names)
+        if snents == 0 {
+            free_buf(sbuf)
             break
         }
-        let wv_ro: &[int] = slice_from_buf(names, buf_len(names))
+        let wv_ro: &[int] = slice_from_buf(sbuf, buf_len(sbuf))
         let mut p = 0
         let mut child_name: [u8; 4096] = [u8(0); 4096]
         let cnv: &mut [u8] = &mut child_name
         let mut child_path: [u8; 4096] = [u8(0); 4096]
-        while p < nbytes {
+        while p < snbytes {
             let mut cn = 0
-            while p + cn < nbytes and gu_words_get_byte(wv_ro, p + cn) != 0 {
-                if cn < 4096 { cnv[cn] = u8(gu_words_get_byte(wv_ro, p + cn) & 255) }
+            while p + cn < snbytes {
+                let idx = p + cn
+                let wi = idx >> 3
+                let sh = (idx & 7) << 3
+                let byte = (wv_ro[clamp(wi, 0, 1000000000)] >> sh) & 255
+                if byte == 0 { break }
+                if cn < 4096 { cnv[cn] = u8(byte) }
                 cn = cn + 1
             }
             p = p + cn + 1
@@ -340,7 +393,8 @@ fn cmd_rm_slice(path: &[u8], plen: int, recursive: bool, force: bool, remove_dir
                 }
             }
         }
-        free_buf(names)
+        free_buf(sbuf)
+        if scode != 0 { status = 1 }
         if status != 0 { break }
     }
     let rr = gu_remove_slice(path, plen, true)
@@ -411,7 +465,7 @@ fn cmd_rm(arg_start: int, argc: int) -> int {
 // ---------- ln ----------
 fn cmd_ln_one(target: &[u8], tlen: int, linkp: &[u8], llen: int, symbolic: bool, force: bool, verbose: bool) -> int {
     let mut st_dst: [u8; 144] = [u8(0); 144]
-    let dst_exists = gu_lstat_slice(linkp, llen, &mut st_dst) == 0
+    let dst_exists = gu_lstat_slice(linkp, llen, &mut st_dst) >= 0
     if dst_exists {
         if !force {
             gu_err_path_bytes("ln", linkp, llen, -17)
@@ -419,7 +473,7 @@ fn cmd_ln_one(target: &[u8], tlen: int, linkp: &[u8], llen: int, symbolic: bool,
         }
         if !symbolic {
             let mut st_src: [u8; 144] = [u8(0); 144]
-            if gu_lstat_slice(target, tlen, &mut st_src) == 0 {
+            if gu_lstat_slice(target, tlen, &mut st_src) >= 0 {
                 let ss = gu_stat_decode(&st_src)
                 let sd = gu_stat_decode(&st_dst)
                 if ss.dev == sd.dev and ss.ino == sd.ino {
@@ -506,9 +560,9 @@ fn cmd_ln(arg_start: int, argc: int) -> int {
     let dst = host_arg_at(argc - 1)
     let dlen = gu_str_copy_to(dst, &mut db)
     let is_dst_dir = if no_deref {
-        gu_lstat_slice(&db, dlen, &mut st) == 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+        gu_lstat_slice(&db, dlen, &mut st) >= 0 and (gu_stat_kind(gu_le_u32(&st, 24)) >= GU_FT_DIR and gu_stat_kind(gu_le_u32(&st, 24)) <= GU_FT_DIR)
     } else {
-        gu_stat_follow_slice(&db, dlen, &mut st) == 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+        gu_stat_follow_slice(&db, dlen, &mut st) >= 0 and (gu_stat_kind(gu_le_u32(&st, 24)) >= GU_FT_DIR and gu_stat_kind(gu_le_u32(&st, 24)) <= GU_FT_DIR)
     }
     if rem == 2 and !is_dst_dir {
         let tlen = gu_str_copy_to(host_arg_at(i), &mut tb)
@@ -531,44 +585,9 @@ fn cmd_ln(arg_start: int, argc: int) -> int {
 }
 
 // ---------- chmod ----------
-fn cmd_chmod_slice(path: &[u8], plen: int, mode_spec: str, recursive: bool, verbose: bool, depth: int) -> int {
-    if depth > 64 { gu_err_path_bytes("chmod", path, plen, -40); return 1 }
-    let mut st: [u8; 144] = [u8(0); 144]
-    let sr = gu_lstat_slice(path, plen, &mut st)
-    if sr < 0 { gu_err_path_bytes("chmod", path, plen, sr); return 1 }
-    let raw_mode = gu_le_u32(&st, 24)
-    let kind = gu_stat_kind(raw_mode)
-    if kind == GU_FT_LNK {
-        if !recursive {
-            let sr2 = gu_stat_follow_slice(path, plen, &mut st)
-            if sr2 < 0 { gu_err_path_bytes("chmod", path, plen, sr2); return 1 }
-        } else {
-            return 0
-        }
-    }
-    let cur_mode = gu_le_u32(&st, 24) & 4095
-    let is_dir = gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
-    let mut new_mode = 0
-    match gu_parse_mode(mode_spec, cur_mode, is_dir) {
-        Ok(m) => { new_mode = m },
-        Err(_) => { gu_err_msg("chmod", "invalid mode"); return 1 },
-    }
-    if new_mode > 511 {
-        gu_err_msg("chmod", "modes above 0777 (suid/sgid/sticky) are unsupported by Golda host_chmod")
-        return 1
-    }
-    let cr = gu_chmod_slice(path, plen, new_mode)
-    if cr < 0 { gu_err_path_bytes("chmod", path, plen, cr); return 1 }
-    if verbose {
-        let _1 = gu_write_str(1, "mode of '")
-        let _2 = gu_write_all(1, path, 0, plen)
-        let _3 = gu_write_str(1, "' changed to 0")
-        let _4 = gu_write_u64_base(1, new_mode, 8)
-        let _5 = gu_write_byte(1, 10)
-    }
-    if !recursive or !is_dir { return 0 }
+fn cmd_chmod_collect(path: &[u8], plen: int) -> RmNames {
     let dfd = gu_open_dir_slice(path, plen)
-    if dfd < 0 { gu_err_path_bytes("chmod", path, plen, dfd); return 1 }
+    if dfd < 0 { gu_err_path_bytes("chmod", path, plen, dfd); return new RmNames { buf: alloc_buf(1), nbytes: 0, nents: 0, code: 2 } }
     let mut dbuf: [u8; 32768] = [u8(0); 32768]
     let dv: &mut [u8] = &mut dbuf
     let mut names = alloc_buf(512)
@@ -594,9 +613,21 @@ fn cmd_chmod_slice(path: &[u8], plen: int, mode_spec: str, recursive: bool, verb
                             }
                             let wv: &mut [int] = slice_from_buf(names, ncap_w)
                             for k in 0..elen {
-                                gu_words_set_byte(wv, nbytes + k, i64(dv[ent.name_start + k]))
+                                {
+                                    let sidx = nbytes + k
+                                    let swi = sidx >> 3
+                                    let ssh = (sidx & 7) << 3
+                                    let cwi = clamp(swi, 0, 1000000000)
+                                    wv[cwi] = (wv[cwi] & (0 - 1 - (255 << ssh))) | ((i64(dv[ent.name_start + k]) & 255) << ssh)
+                                }
                             }
-                            gu_words_set_byte(wv, nbytes + elen, 0)
+                            {
+                                let sidx = nbytes + elen
+                                let swi = sidx >> 3
+                                let ssh = (sidx & 7) << 3
+                                let cwi = clamp(swi, 0, 1000000000)
+                                wv[cwi] = wv[cwi] & (0 - 1 - (255 << ssh))
+                            }
                             nbytes = nbytes + elen + 1
                         }
                         at = ent.next
@@ -606,15 +637,69 @@ fn cmd_chmod_slice(path: &[u8], plen: int, mode_spec: str, recursive: bool, verb
         }
     }
     let _c = host_close(dfd)
-    let wv_ro: &[int] = slice_from_buf(names, buf_len(names))
+    return new RmNames { buf: names, nbytes: nbytes, nents: 0, code: 0 }
+}
+
+fn cmd_chmod_slice(path: &[u8], plen: int, mode_spec: str, recursive: bool, verbose: bool, depth: int) -> int {
+    if depth > 64 { gu_err_path_bytes("chmod", path, plen, -40); return 1 }
+    let mut st: [u8; 144] = [u8(0); 144]
+    let sr = gu_lstat_slice(path, plen, &mut st)
+    if sr < 0 { gu_err_path_bytes("chmod", path, plen, sr); return 1 }
+    let mut sdec = gu_stat_decode(&st)
+    let raw_mode = sdec.mode
+    let kind = gu_stat_kind(raw_mode)
+    let is_lnk = kind >= GU_FT_LNK and kind <= GU_FT_LNK
+    if is_lnk {
+        if !recursive {
+            let sr2 = gu_stat_follow_slice(path, plen, &mut st)
+            if sr2 < 0 { gu_err_path_bytes("chmod", path, plen, sr2); return 1 }
+            sdec = gu_stat_decode(&st)
+        } else {
+            return 0
+        }
+    }
+    let cur_mode = sdec.mode & 4095
+    let kind2 = gu_stat_kind(sdec.mode)
+    let is_dir = kind2 >= GU_FT_DIR and kind2 <= GU_FT_DIR
+    let mut new_mode = 0
+    match gu_parse_mode(mode_spec, cur_mode, is_dir) {
+        Ok(m) => { new_mode = m },
+        Err(_) => { gu_err_msg("chmod", "invalid mode"); return 1 },
+    }
+    if new_mode > 511 {
+        gu_err_msg("chmod", "modes above 0777 (suid/sgid/sticky) are unsupported by Golda host_chmod")
+        return 1
+    }
+    let cr = gu_chmod_slice(path, plen, new_mode)
+    if cr < 0 { gu_err_path_bytes("chmod", path, plen, cr); return 1 }
+    if verbose {
+        let _1 = gu_write_str(1, "mode of '")
+        let _2 = gu_write_all(1, path, 0, plen)
+        let _3 = gu_write_str(1, "' changed to 0")
+        let _4 = gu_write_u64_base(1, new_mode, 8)
+        let _5 = gu_write_byte(1, 10)
+    }
+    if !recursive or !is_dir { return 0 }
+    let sb = cmd_chmod_collect(path, plen)
+    let sbuf = sb.buf
+    let nbytes = sb.nbytes
+    let scode = sb.code
+    if scode == 2 { free_buf(sbuf); return 1 }
+    let mut status = 0
+    let wv_ro: &[int] = slice_from_buf(sbuf, buf_len(sbuf))
     let mut p = 0
     let mut cn_buf: [u8; 4096] = [u8(0); 4096]
     let cnv: &mut [u8] = &mut cn_buf
     let mut cp_buf: [u8; 4096] = [u8(0); 4096]
     while p < nbytes {
         let mut cn = 0
-        while p + cn < nbytes and gu_words_get_byte(wv_ro, p + cn) != 0 {
-            if cn < 4096 { cnv[cn] = u8(gu_words_get_byte(wv_ro, p + cn) & 255) }
+        while p + cn < nbytes {
+            let idx = p + cn
+            let wi = idx >> 3
+            let sh = (idx & 7) << 3
+            let byte = (wv_ro[clamp(wi, 0, 1000000000)] >> sh) & 255
+            if byte == 0 { break }
+            if cn < 4096 { cnv[cn] = u8(byte) }
             cn = cn + 1
         }
         p = p + cn + 1
@@ -623,7 +708,7 @@ fn cmd_chmod_slice(path: &[u8], plen: int, mode_spec: str, recursive: bool, verb
             if cmd_chmod_slice(&cp_buf, cplen, mode_spec, true, verbose, depth + 1) != 0 { status = 1 }
         }
     }
-    free_buf(names)
+    free_buf(sbuf)
     return status
 }
 
@@ -679,12 +764,14 @@ fn cmd_chmod(arg_start: int, argc: int) -> int {
 }
 
 // ---------- truncate ----------
-fn cmd_truncate(arg_start: int, argc: int) -> int {
+fn cmd_truncate_parse(arg_start: int, argc: int, oout: &mut [int]) -> int {
     let mut no_create = false
-    let mut size_spec = ""
     let mut have_size = false
-    let mut ref_file = ""
     let mut have_ref = false
+    let mut size_aidx = 0 - 1
+    let mut size_off = 0
+    let mut ref_aidx = 0 - 1
+    let mut ref_off = 0
     let mut i = arg_start
     let mut end_opts = false
     while i < argc and !end_opts {
@@ -698,16 +785,16 @@ fn cmd_truncate(arg_start: int, argc: int) -> int {
         else if str_eq(a, "--no-create") { no_create = true; i = i + 1 }
         else if str_eq(a, "--size") or str_eq(a, "--reference") {
             if i + 1 >= argc { gu_err_long_req_arg("truncate", a); return 1 }
-            if str_eq(a, "--size") { size_spec = host_arg_at(i + 1); have_size = true }
-            else { ref_file = host_arg_at(i + 1); have_ref = true }
+            if str_eq(a, "--size") { size_aidx = i + 1; size_off = 0; have_size = true }
+            else { ref_aidx = i + 1; ref_off = 0; have_ref = true }
             i = i + 2
         } else {
             let mut handled = false
             match gu_long_opt_value(a, "--size") {
-                Some(v) => { size_spec = v; have_size = true; i = i + 1; handled = true }, None => {},
+                Some(v) => { size_aidx = i; size_off = 7; have_size = true; i = i + 1; handled = true }, None => {},
             }
             if !handled { match gu_long_opt_value(a, "--reference") {
-                Some(v) => { ref_file = v; have_ref = true; i = i + 1; handled = true }, None => {},
+                Some(v) => { ref_aidx = i; ref_off = 12; have_ref = true; i = i + 1; handled = true }, None => {},
             }}
             if handled { continue }
             if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
@@ -717,16 +804,17 @@ fn cmd_truncate(arg_start: int, argc: int) -> int {
                     let c = str_byte_at(a, j)
                     if c == 99 { no_create = true; j = j + 1 }
                     else if c == 115 or c == 114 {
-                        let mut val = ""
+                        let mut vai = i
+                        let mut voff = 0
                         if j + 1 < an {
-                            val = str_slice(a, j + 1, an)
+                            voff = j + 1
                         } else {
                             if i + 1 >= argc { gu_err_opt_req_arg("truncate", c); return 1 }
                             i = i + 1
-                            val = host_arg_at(i)
+                            vai = i
                         }
-                        if c == 115 { size_spec = val; have_size = true }
-                        else { ref_file = val; have_ref = true }
+                        if c == 115 { size_aidx = vai; size_off = voff; have_size = true }
+                        else { ref_aidx = vai; ref_off = voff; have_ref = true }
                         break
                     } else { gu_err_invalid_opt("truncate", c); return 1 }
                 }
@@ -736,8 +824,29 @@ fn cmd_truncate(arg_start: int, argc: int) -> int {
             } else { break }
         }
     }
-    if !have_size and !have_ref { gu_err_msg("truncate", "you must specify either '--size' or '--reference'"); return 1 }
-    if i >= argc { gu_err_msg("truncate", "missing file operand"); return 1 }
+    oout[0] = if no_create { 1 } else { 0 }
+    oout[1] = if have_size { 1 } else { 0 }
+    oout[2] = if have_ref { 1 } else { 0 }
+    oout[3] = i
+    oout[4] = size_aidx
+    oout[5] = size_off
+    oout[6] = ref_aidx
+    oout[7] = ref_off
+    return 0 - 1
+}
+
+fn cmd_truncate_run(no_create: bool, have_size: bool, have_ref: bool, i0: int, argc: int, size_aidx: int, size_off: int, ref_aidx: int, ref_off: int) -> int {
+    let mut i = i0
+    let mut ref_file = ""
+    if have_ref {
+        let ra = host_arg_at(ref_aidx)
+        ref_file = str_slice(ra, ref_off, str_len(ra))
+    }
+    let mut size_spec = ""
+    if have_size {
+        let sa = host_arg_at(size_aidx)
+        size_spec = str_slice(sa, size_off, str_len(sa))
+    }
     let mut base_size = 0
     if have_ref {
         let mut rst: [u8; 144] = [u8(0); 144]
@@ -785,7 +894,7 @@ fn cmd_truncate(arg_start: int, argc: int) -> int {
             i = i + 1
             continue
         }
-        let cur_sz = if sr == 0 { gu_le_i64(&st, 48) } else { 0 }
+        let cur_sz = if sr >= 0 { gu_le_i64(&st, 48) } else { 0 }
         let mut target = delta
         if have_size {
             if op == 1 { target = cur_sz + delta }
@@ -806,6 +915,17 @@ fn cmd_truncate(arg_start: int, argc: int) -> int {
     return status
 }
 
+fn cmd_truncate(arg_start: int, argc: int) -> int {
+    let mut oout_arr: [int; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let oov: &mut [int] = &mut oout_arr
+    let pst = cmd_truncate_parse(arg_start, argc, oov)
+    if pst >= 0 { return pst }
+    let have_size = oov[1] != 0
+    let have_ref = oov[2] != 0
+    if !have_size and !have_ref { gu_err_msg("truncate", "you must specify either '--size' or '--reference'"); return 1 }
+    if oov[3] >= argc { gu_err_msg("truncate", "missing file operand"); return 1 }
+    return cmd_truncate_run(oov[0] != 0, have_size, have_ref, oov[3], argc, oov[4], oov[5], oov[6], oov[7])
+}
 // ---------- cp ----------
 fn cmd_cp_file(src: &[u8], slen: int, dst: &[u8], dlen: int, force: bool, no_clobber: bool, preserve: bool, verbose: bool) -> int {
     let mut st_src: [u8; 144] = [u8(0); 144]
@@ -813,7 +933,7 @@ fn cmd_cp_file(src: &[u8], slen: int, dst: &[u8], dlen: int, force: bool, no_clo
     let sr = gu_stat_follow_slice(src, slen, &mut st_src)
     if sr < 0 { gu_err_path_bytes("cp", src, slen, sr); return 1 }
     let src_mode = gu_le_u32(&st_src, 24) & 511
-    let dst_exists = gu_lstat_slice(dst, dlen, &mut st_dst) == 0
+    let dst_exists = gu_lstat_slice(dst, dlen, &mut st_dst) >= 0
     if dst_exists {
         if no_clobber { return 0 }
         let ss = gu_stat_decode(&st_src)
@@ -867,18 +987,73 @@ fn cmd_cp_file(src: &[u8], slen: int, dst: &[u8], dlen: int, force: bool, no_clo
     return status
 }
 
+fn cmd_cp_collect(src: &[u8], slen: int) -> RmNames {
+    let dfd = gu_open_dir_slice(src, slen)
+    if dfd < 0 { gu_err_path_bytes("cp", src, slen, dfd); return new RmNames { buf: alloc_buf(1), nbytes: 0, nents: 0, code: 2 } }
+    let mut dbuf: [u8; 32768] = [u8(0); 32768]
+    let dv: &mut [u8] = &mut dbuf
+    let mut names = alloc_buf(512)
+    let mut nbytes = 0
+    let mut ncap_w = 512
+    let mut status = 0
+    let mut reading = true
+    while reading {
+        let rn = host_read_dir(dfd, dv)
+        if rn <= 0 { reading = false }
+        else {
+            let mut at = 0
+            while at < rn {
+                match gu_parse_dirent(dv, at, rn) {
+                    Err(_) => { reading = false; break },
+                    Ok(ent) => {
+                        if !gu_is_dot_or_dotdot(dv, ent.name_start, ent.name_end) {
+                            let elen = ent.name_end - ent.name_start
+                            let need_w = div_or(nbytes + elen + 1 + 7, 8, 1)
+                            if need_w > ncap_w {
+                                names = gu_pbuf_grow(names, need_w)
+                                ncap_w = buf_len(names)
+                            }
+                            let wv: &mut [int] = slice_from_buf(names, ncap_w)
+                            for k in 0..elen {
+                                {
+                                    let sidx = nbytes + k
+                                    let swi = sidx >> 3
+                                    let ssh = (sidx & 7) << 3
+                                    let cwi = clamp(swi, 0, 1000000000)
+                                    wv[cwi] = (wv[cwi] & (0 - 1 - (255 << ssh))) | ((i64(dv[ent.name_start + k]) & 255) << ssh)
+                                }
+                            }
+                            {
+                                let sidx = nbytes + elen
+                                let swi = sidx >> 3
+                                let ssh = (sidx & 7) << 3
+                                let cwi = clamp(swi, 0, 1000000000)
+                                wv[cwi] = wv[cwi] & (0 - 1 - (255 << ssh))
+                            }
+                            nbytes = nbytes + elen + 1
+                        }
+                        at = ent.next
+                    },
+                }
+            }
+        }
+    }
+    let _c = host_close(dfd)
+    return new RmNames { buf: names, nbytes: nbytes, nents: 0, code: 0 }
+}
+
 fn cmd_cp_entry(src: &[u8], slen: int, dst: &[u8], dlen: int, recursive: bool, force: bool, no_clobber: bool, no_deref: bool, preserve: bool, verbose: bool, depth: int) -> int {
     if depth > 64 { gu_err_path_bytes("cp", src, slen, -40); return 1 }
     let mut st: [u8; 144] = [u8(0); 144]
     let sr = if no_deref { gu_lstat_slice(src, slen, &mut st) } else { gu_stat_follow_slice(src, slen, &mut st) }
     if sr < 0 { gu_err_path_bytes("cp", src, slen, sr); return 1 }
     let kind = gu_stat_kind(gu_le_u32(&st, 24))
-    if kind == GU_FT_LNK and no_deref {
+    if (kind >= GU_FT_LNK and kind <= GU_FT_LNK) and no_deref {
         let mut ltarget: [u8; 4096] = [u8(0); 4096]
         let lt = gu_readlink_slice(src, slen, &mut ltarget)
         if lt < 0 { gu_err_path_bytes("cp", src, slen, lt); return 1 }
         let mut dst_st: [u8; 144] = [u8(0); 144]
-        if gu_lstat_slice(dst, dlen, &mut dst_st) == 0 {
+        if gu_lstat_slice(dst, dlen, &mut dst_st) >= 0 {
             if no_clobber { return 0 }
             let _u = gu_remove_slice(dst, dlen, false)
         }
@@ -918,46 +1093,13 @@ fn cmd_cp_entry(src: &[u8], slen: int, dst: &[u8], dlen: int, recursive: bool, f
         gu_err_path_bytes("cp", dst, dlen, -20)
         return 1
     }
-    let dfd = gu_open_dir_slice(src, slen)
-    if dfd < 0 { gu_err_path_bytes("cp", src, slen, dfd); return 1 }
-    let mut dbuf: [u8; 32768] = [u8(0); 32768]
-    let dv: &mut [u8] = &mut dbuf
-    let mut names = alloc_buf(512)
-    let mut nbytes = 0
-    let mut ncap_w = 512
+    let sb = cmd_cp_collect(src, slen)
+    let sbuf = sb.buf
+    let nbytes = sb.nbytes
+    let scode = sb.code
+    if scode == 2 { free_buf(sbuf); return 1 }
     let mut status = 0
-    let mut reading = true
-    while reading {
-        let rn = host_read_dir(dfd, dv)
-        if rn <= 0 { reading = false }
-        else {
-            let mut at = 0
-            while at < rn {
-                match gu_parse_dirent(dv, at, rn) {
-                    Err(_) => { reading = false; break },
-                    Ok(ent) => {
-                        if !gu_is_dot_or_dotdot(dv, ent.name_start, ent.name_end) {
-                            let elen = ent.name_end - ent.name_start
-                            let need_w = div_or(nbytes + elen + 1 + 7, 8, 1)
-                            if need_w > ncap_w {
-                                names = gu_pbuf_grow(names, need_w)
-                                ncap_w = buf_len(names)
-                            }
-                            let wv: &mut [int] = slice_from_buf(names, ncap_w)
-                            for k in 0..elen {
-                                gu_words_set_byte(wv, nbytes + k, i64(dv[ent.name_start + k]))
-                            }
-                            gu_words_set_byte(wv, nbytes + elen, 0)
-                            nbytes = nbytes + elen + 1
-                        }
-                        at = ent.next
-                    },
-                }
-            }
-        }
-    }
-    let _c = host_close(dfd)
-    let wv_ro: &[int] = slice_from_buf(names, buf_len(names))
+    let wv_ro: &[int] = slice_from_buf(sbuf, buf_len(sbuf))
     let mut p = 0
     let mut cn_buf: [u8; 4096] = [u8(0); 4096]
     let cnv: &mut [u8] = &mut cn_buf
@@ -965,8 +1107,13 @@ fn cmd_cp_entry(src: &[u8], slen: int, dst: &[u8], dlen: int, recursive: bool, f
     let mut dp_buf: [u8; 4096] = [u8(0); 4096]
     while p < nbytes {
         let mut cn = 0
-        while p + cn < nbytes and gu_words_get_byte(wv_ro, p + cn) != 0 {
-            if cn < 4096 { cnv[cn] = u8(gu_words_get_byte(wv_ro, p + cn) & 255) }
+        while p + cn < nbytes {
+            let idx = p + cn
+            let wi = idx >> 3
+            let sh = (idx & 7) << 3
+            let byte = (wv_ro[clamp(wi, 0, 1000000000)] >> sh) & 255
+            if byte == 0 { break }
+            if cn < 4096 { cnv[cn] = u8(byte) }
             cn = cn + 1
         }
         p = p + cn + 1
@@ -978,7 +1125,7 @@ fn cmd_cp_entry(src: &[u8], slen: int, dst: &[u8], dlen: int, recursive: bool, f
             }
         }
     }
-    free_buf(names)
+    free_buf(sbuf)
     return status
 }
 
@@ -1032,7 +1179,7 @@ fn cmd_cp(arg_start: int, argc: int) -> int {
     let mut jb: [u8; 4096] = [u8(0); 4096]
     let mut st: [u8; 144] = [u8(0); 144]
     let dlen = gu_str_copy_to(dst, &mut db)
-    let is_dst_dir = gu_stat_follow_slice(&db, dlen, &mut st) == 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+    let is_dst_dir = gu_stat_follow_slice(&db, dlen, &mut st) >= 0 and (gu_stat_kind(gu_le_u32(&st, 24)) >= GU_FT_DIR and gu_stat_kind(gu_le_u32(&st, 24)) <= GU_FT_DIR)
     if rem == 2 and !is_dst_dir {
         let slen = gu_str_copy_to(host_arg_at(i), &mut sb)
         return cmd_cp_entry(&sb, slen, &db, dlen, recursive, force, no_clobber, no_deref, preserve, verbose, 0)
@@ -1053,7 +1200,7 @@ fn cmd_cp(arg_start: int, argc: int) -> int {
 // ---------- mv ----------
 fn cmd_mv_one(src: &[u8], slen: int, dst: &[u8], dlen: int, no_clobber: bool, verbose: bool) -> int {
     let mut dst_st: [u8; 144] = [u8(0); 144]
-    if no_clobber and gu_lstat_slice(dst, dlen, &mut dst_st) == 0 {
+    if no_clobber and gu_lstat_slice(dst, dlen, &mut dst_st) >= 0 {
         return 0
     }
     let rr = gu_rename_slice(src, slen, dst, dlen)
@@ -1126,7 +1273,7 @@ fn cmd_mv(arg_start: int, argc: int) -> int {
     let mut jb: [u8; 4096] = [u8(0); 4096]
     let mut st: [u8; 144] = [u8(0); 144]
     let dlen = gu_str_copy_to(dst, &mut db)
-    let is_dst_dir = gu_stat_follow_slice(&db, dlen, &mut st) == 0 and gu_stat_kind(gu_le_u32(&st, 24)) == GU_FT_DIR
+    let is_dst_dir = gu_stat_follow_slice(&db, dlen, &mut st) >= 0 and (gu_stat_kind(gu_le_u32(&st, 24)) >= GU_FT_DIR and gu_stat_kind(gu_le_u32(&st, 24)) <= GU_FT_DIR)
     if rem == 2 and !is_dst_dir {
         let slen = gu_str_copy_to(host_arg_at(i), &mut sb)
         return cmd_mv_one(&sb, slen, &db, dlen, no_clobber, verbose)

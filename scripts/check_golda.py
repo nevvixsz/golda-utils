@@ -325,19 +325,9 @@ def check_repo(entry: Path) -> Tuple[List[str], List[str]]:
     for ch, origin, lineno in delim_stack:
         errors.append(f"{origin}:{lineno}: unclosed delimiter '{ch}'")
 
-    # Pass 2: struct OwnedBuf check + fn body checks
-    in_struct: str | None = None
-    for origin, lineno, raw, clean in sanitized:
-        ms = re.match(r"^\s*struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", clean)
-        if ms:
-            in_struct = ms.group(1)
-            continue
-        if in_struct:
-            if "}" in clean:
-                in_struct = None
-                continue
-            if "OwnedBuf" in clean:
-                errors.append(f"{origin}:{lineno}: OwnedBuf nested inside struct '{in_struct}'")
+    # Pass 2: (formerly: OwnedBuf-in-struct ban. Current Golda main supports
+    # OwnedBuf fields inside structs, and the threading-struct pattern is
+    # used throughout the *slice helpers, so this check was removed.)
 
     # Pass 3: check calls, banned builtins, bare struct literals, keywords, OwnedBuf moves
     call_re = re.compile(r"(?<![A-Za-z0-9_\.])((?:std\.os\.)?[A-Za-z_][A-Za-z0-9_]*)\s*\(")

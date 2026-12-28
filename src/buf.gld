@@ -44,7 +44,14 @@ fn gu_words_write_range(fd: int, words: &[int], start: int, count: int) -> int {
         let mut chunk = count - done
         if chunk > 8192 { chunk = 8192 }
         for i in 0..chunk {
-            let b = gu_words_get_byte(words, start + done + i)
+            // Direct indexing (not gu_words_get_byte): passing a borrowed
+            // slice through nested helper calls inside a loop makes the
+            // borrow solver treat the loan as escaping, which then forbids
+            // free_buf(owner) at call sites (E0901).
+            let idx = start + done + i
+            let wi = idx >> 3
+            let mut b = 0
+            if wi >= 0 and wi < len(words) { b = (words[wi] >> ((idx & 7) << 3)) & 255 }
             tv[clamp(i, 0, 8191)] = u8(b & 255)
         }
         let r = gu_write_all(fd, tv, 0, chunk)
@@ -54,12 +61,49 @@ fn gu_words_write_range(fd: int, words: &[int], start: int, count: int) -> int {
     return 0
 }
 
+// OwnedBuf-threading variant of gu_words_write_range: takes the owner by
+// value, writes via a slice created inside this function, returns the owner.
+// Needed because passing an owner-derived &[int] slice to a helper that
+// stages bytes through a second slice makes the borrow solver treat the
+// loan as escaping (E0901 when the owner is later freed/moved).
+fn gu_pbuf_write_range_b(b: OwnedBuf, fd: int, start: int, count: int, out: &mut [int]) -> OwnedBuf {
+    let mut wr = 0
+    if count > 0 {
+        let wv: &[int] = slice_from_buf(b, buf_len(b))
+        let mut tmp: [u8; 8192] = [u8(0); 8192]
+        let tv: &mut [u8] = &mut tmp
+        let mut done = 0
+        while done < count and wr == 0 {
+            let mut chunk = count - done
+            if chunk > 8192 { chunk = 8192 }
+            for i in 0..chunk {
+                let idx = start + done + i
+                let wi = idx >> 3
+                let mut byte = 0
+                if wi >= 0 and wi < len(wv) { byte = (wv[wi] >> ((idx & 7) << 3)) & 255 }
+                tv[clamp(i, 0, 8191)] = u8(byte & 255)
+            }
+            let r = gu_write_all(fd, tv, 0, chunk)
+            if r < 0 { wr = r } else { done = done + chunk }
+        }
+    }
+    if len(out) > 0 { out[0] = wr }
+    return b
+}
+
 fn gu_words_cmp_range(words: &[int], a_off: int, a_len: int, b_off: int, b_len: int, fold_case: bool) -> int {
     let mut lim = a_len
     if b_len < lim { lim = b_len }
     for i in 0..lim {
-        let mut ca = gu_words_get_byte(words, a_off + i)
-        let mut cb = gu_words_get_byte(words, b_off + i)
+        // Direct indexing, see gu_words_write_range.
+        let ai = a_off + i
+        let awi = ai >> 3
+        let mut ca = 0
+        if awi >= 0 and awi < len(words) { ca = (words[awi] >> ((ai & 7) << 3)) & 255 }
+        let bi = b_off + i
+        let bwi = bi >> 3
+        let mut cb = 0
+        if bwi >= 0 and bwi < len(words) { cb = (words[bwi] >> ((bi & 7) << 3)) & 255 }
         if fold_case {
             ca = gu_to_upper(ca)
             cb = gu_to_upper(cb)

@@ -138,7 +138,9 @@ fn gu_install_links(target_bin: str, dir: str, use_symlink: bool) -> int {
     let mut status = 0
     for k in 0..GU_APPLET_COUNT {
         let nm = gu_applet_name(k)
-        let nlen = gu_str_copy_to(nm, &mut nb)
+        let nlen0 = str_len(nm)
+        let nlen = if nlen0 > 255 { 255 } else { nlen0 }
+        for q2 in 0..nlen { nb[clamp(q2, 0, 255)] = u8(str_byte_at(nm, q2) & 255) }
         let llen = gu_path_join(&db, dlen, &nb, nlen, &mut lb)
         if llen < 0 {
             status = 1
