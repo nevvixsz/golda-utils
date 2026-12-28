@@ -119,28 +119,12 @@ fn gu_write_str_nl(fd: int, s: str) -> int {
     return gu_write_byte(fd, 10)
 }
 
-fn gu_write_u64_base(fd: int, value: int, base: int) -> int {
-    if base < 2 or base > 16 { return -22 }
+fn gu_write_u64_neg(fd: int, unsigned_v0: int, base: int) -> int {
     let mut tmp: [u8; 64] = [u8(0); 64]
     let view: &mut [u8] = &mut tmp
     let digits = "0123456789abcdef"
-    if value == 0 {
-        return gu_write_byte(fd, 48)
-    }
-    let mut v = value
-    let mut neg = false
-    if v < 0 and base == 10 {
-        neg = true
-        // Avoid -MIN_I64 overflow
-        if v == -9223372036854775807 - 1 {
-            return gu_write_str(fd, "-9223372036854775808")
-        }
-        v = 0 - v
-    }
     let mut count = 0
-    let mut unsigned_v = v
-    if v < 0 {
-        // Unsigned formatting for hex/octal of negative int
+    let mut unsigned_v = unsigned_v0
         let mut shift = 60
         if base == 8 { shift = 63 }
         if base == 16 {
@@ -174,13 +158,38 @@ fn gu_write_u64_base(fd: int, value: int, base: int) -> int {
             }
             return gu_write_all(fd, view, 0, count)
         }
-    }
-    while unsigned_v > 0 and count < 64 {
+    return gu_write_all(fd, view, 0, count)
+}
+
+fn gu_write_u64_digits(unsigned_v0: int, base: int, view: &mut [u8]) -> int {
+    let digits = "0123456789abcdef"
+    let mut count = 0
+    let mut unsigned_v = unsigned_v0
+    while unsigned_v > 0 {
         let rem = mod_or(unsigned_v, base, 0)
-        view[count] = u8(str_byte_at(digits, rem) & 255)
+        view[clamp(count, 0, 63)] = u8(str_byte_at(digits, rem) & 255)
         unsigned_v = div_or(unsigned_v, base, 0)
         count = count + 1
     }
+    return count
+}
+
+fn gu_write_u64_dec(fd: int, value: int, base: int) -> int {
+    let mut tmp: [u8; 64] = [u8(0); 64]
+    let view: &mut [u8] = &mut tmp
+    if value == 0 {
+        return gu_write_byte(fd, 48)
+    }
+    let mut v = value
+    let mut neg = false
+    if v < 0 {
+        neg = true
+        if v == -9223372036854775807 - 1 {
+            return gu_write_str(fd, "-9223372036854775808")
+        }
+        v = 0 - v
+    }
+    let count = gu_write_u64_digits(v, base, view)
     let mut out: [u8; 66] = [u8(0); 66]
     let ov: &mut [u8] = &mut out
     let mut oidx = 0
@@ -191,12 +200,20 @@ fn gu_write_u64_base(fd: int, value: int, base: int) -> int {
     let mut i = count - 1
     while i >= 0 {
         if oidx < 66 {
-            ov[oidx] = view[i]
+            ov[oidx] = view[clamp(i, 0, 63)]
             oidx = oidx + 1
         }
         i = i - 1
     }
     return gu_write_all(fd, ov, 0, oidx)
+}
+
+fn gu_write_u64_base(fd: int, value: int, base: int) -> int {
+    if base < 2 or base > 16 { return -22 }
+    if value < 0 and base != 10 {
+        return gu_write_u64_neg(fd, value, base)
+    }
+    return gu_write_u64_dec(fd, value, base)
 }
 
 fn gu_write_int(fd: int, value: int) -> int {
@@ -288,9 +305,9 @@ fn gu_fmt_uint_base(value: int, base: int, out: &mut [u8]) -> int {
         }
         return count
     }
-    while v > 0 and count < 64 {
+    while v > 0 {
         let rem = mod_or(v, base, 0)
-        rv[count] = u8(str_byte_at(digits, rem) & 255)
+        rv[clamp(count, 0, 63)] = u8(str_byte_at(digits, rem) & 255)
         v = div_or(v, base, 0)
         count = count + 1
     }
@@ -871,11 +888,7 @@ fn gu_dirname_slice(path: &[u8], plen: int, out: &mut [u8]) -> int {
 
 pure fn gu_le_u32(bytes: &[u8], at: int) -> int {
     if at < 0 or at + 4 > len(bytes) { return 0 }
-    let mut v = 0
-    for i in 0..4 {
-        v = v | (i64(bytes[at + i]) << (i * 8))
-    }
-    return v
+    return i64(bytes[at]) | (i64(bytes[at + 1]) << 8) | (i64(bytes[at + 2]) << 16) | (i64(bytes[at + 3]) << 24)
 }
 
 pure fn gu_le_i64(bytes: &[u8], at: int) -> int {
@@ -1031,6 +1044,35 @@ fn gu_env_get(key: str) -> Option[str] {
 
 // ---------- /etc/passwd & /etc/group name lookup ----------
 
+fn gu_match_passwd_line(line: &[u8], llen: int, target_id: int, out: &mut [u8]) -> int {
+    // Format: name:pw:id:...
+    let mut c1 = -1
+    let mut c2 = -1
+    let mut c3 = -1
+    for i in 0..llen {
+        if i64(line[i]) == 58 {
+            if c1 < 0 { c1 = i }
+            else if c2 < 0 { c2 = i }
+            else if c3 < 0 { c3 = i; break }
+        }
+    }
+    if c1 <= 0 or c2 < 0 or c3 < 0 { return -1 }
+    let mut id_val = 0
+    let mut any = false
+    for i in (c2 + 1)..c3 {
+        let d = i64(line[i])
+        if !gu_is_digit(d) { return -1 }
+        if id_val > 922337203685477580 { return -1 }
+        id_val = id_val * 10 + (d - 48)
+        any = true
+    }
+    if !any or id_val != target_id { return -1 }
+    let mut n = c1
+    if n > len(out) { n = len(out) }
+    for i in 0..n { out[i] = line[i] }
+    return n
+}
+
 fn gu_lookup_id_name(file_path: str, target_id: int, out: &mut [u8]) -> int {
     let fd = host_open(file_path, 0)
     if fd < 0 { return -1 }
@@ -1070,35 +1112,6 @@ fn gu_lookup_id_name(file_path: str, target_id: int, out: &mut [u8]) -> int {
     }
     let _c = host_close(fd)
     return found
-}
-
-fn gu_match_passwd_line(line: &[u8], llen: int, target_id: int, out: &mut [u8]) -> int {
-    // Format: name:pw:id:...
-    let mut c1 = -1
-    let mut c2 = -1
-    let mut c3 = -1
-    for i in 0..llen {
-        if i64(line[i]) == 58 {
-            if c1 < 0 { c1 = i }
-            else if c2 < 0 { c2 = i }
-            else if c3 < 0 { c3 = i; break }
-        }
-    }
-    if c1 <= 0 or c2 < 0 or c3 < 0 { return -1 }
-    let mut id_val = 0
-    let mut any = false
-    for i in (c2 + 1)..c3 {
-        let d = i64(line[i])
-        if !gu_is_digit(d) { return -1 }
-        if id_val > 922337203685477580 { return -1 }
-        id_val = id_val * 10 + (d - 48)
-        any = true
-    }
-    if !any or id_val != target_id { return -1 }
-    let mut n = c1
-    if n > len(out) { n = len(out) }
-    for i in 0..n { out[i] = line[i] }
-    return n
 }
 
 // ---------- Mode & permission formatting (ls / stat) ----------

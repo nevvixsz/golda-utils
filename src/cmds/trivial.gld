@@ -101,9 +101,6 @@ fn cmd_yes(arg_start: int, argc: int) -> int {
     return 0
 }
 
-// ---------- echo ----------
-// GNU echo: supports -n, -e, -E; treats `--` literally; stops option parsing
-// at first non-option or unrecognized flag; handles \a \b \c \e \f \n \r \t \v \\ \0NNN \xHH.
 fn cmd_echo_oct(b: int) -> int {
     if b >= 48 and b <= 55 { return b - 48 }
     return -1
@@ -609,9 +606,6 @@ fn cmd_uname(arg_start: int, argc: int) -> int {
     return 0
 }
 
-// ---------- sleep ----------
-// Parses non-negative decimal/fractional duration with optional s/m/h/d suffix.
-// Stores seconds in out[0], nanoseconds (0..999999999) in out[1].
 fn cmd_sleep_parse(s: str, out: &mut [int]) -> bool {
     let n = str_len(s)
     if n == 0 { return false }

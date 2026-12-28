@@ -2,13 +2,13 @@
 
 // ---------- cut ----------
 // Range list stored in `starts: [int; 128]`, `ends: [int; 128]` (1-based inclusive, 0 = unbounded end).
-fn cmd_cut_parse_ranges(spec: str, starts: &mut [int], ends: &mut [int], count_out: &mut [int]) -> bool {
+fn cmd_cut_parse_ranges(spec: str, starts: &mut [int], ends: &mut [int]) -> int {
     let n = str_len(spec)
-    if n == 0 { return false }
+    if n == 0 { return -1 }
     let mut i = 0
     let mut cnt = 0
     while i <= n {
-        if cnt >= 128 { return false }
+        if cnt >= 128 { return -1 }
         let mut s = 0
         let mut e = 0
         let mut has_s = false
@@ -28,16 +28,16 @@ fn cmd_cut_parse_ranges(spec: str, starts: &mut [int], ends: &mut [int], count_o
                 i = i + 1
             }
         }
-        if !has_s and !has_e { return false }
-        if has_s and s == 0 { return false }
-        if has_e and e == 0 { return false }
+        if !has_s and !has_e { return -1 }
+        if has_s and s == 0 { return -1 }
+        if has_e and e == 0 { return -1 }
         if !has_dash {
             starts[cnt] = s
             ends[cnt] = s
         } else {
             let rs = if has_s { s } else { 1 }
             let re = if has_e { e } else { 9223372036854775807 }
-            if rs > re { return false }
+            if rs > re { return -1 }
             starts[cnt] = rs
             ends[cnt] = re
         }
@@ -46,13 +46,12 @@ fn cmd_cut_parse_ranges(spec: str, starts: &mut [int], ends: &mut [int], count_o
         let sep = str_byte_at(spec, i)
         if sep == 44 or sep == 32 or sep == 9 {
             i = i + 1
-            if i == n { return false }
+            if i == n { return -1 }
         } else {
-            return false
+            return -1
         }
     }
-    count_out[0] = cnt
-    return cnt > 0
+    return cnt
 }
 
 fn cmd_cut_selected(pos: int, starts: &[int], ends: &[int], nrange: int, complement: bool) -> bool {
@@ -67,26 +66,48 @@ fn cmd_cut_selected(pos: int, starts: &[int], ends: &[int], nrange: int, complem
     return hit
 }
 
-fn cmd_cut_line(line: &[int], loff: int, llen: int, mode: int, delim_b: int, out_delim: str, only_delim: bool, starts: &[int], ends: &[int], nrange: int, complement: bool, line_term: int) -> int {
-    // mode: 0=bytes/chars, 1=fields
+fn cmd_cut_line(line: &[int], loff: int, llen: int, mode: int, delim_b: int, odel_bytes: &[u8], odel_len: int, only_delim: bool, starts: &[int], ends: &[int], nrange: int, complement: bool, line_term: int) -> int {
+    // NOTE: byte access and range checks are inlined (direct indexing) rather
+    // than calling gu_words_get_byte/cmd_cut_selected/gu_words_write_range:
+    // passing borrowed slices through nested helpers in loops makes the
+    // borrow solver treat the loans as escaping (E0901 at callers).
     if mode == 0 {
         for j in 0..llen {
-            if cmd_cut_selected(j + 1, starts, ends, nrange, complement) {
-                if gu_write_byte(1, gu_words_get_byte(line, loff + j)) < 0 { return -1 }
+            let mut hit = false
+            for r in 0..nrange {
+                if j + 1 >= starts[r] and j + 1 <= ends[r] { hit = true; break }
+            }
+            if complement { hit = !hit }
+            if hit {
+                let idx = loff + j
+                let wi = idx >> 3
+                let mut bv = 0
+                if wi >= 0 and wi < len(line) { bv = (line[wi] >> ((idx & 7) << 3)) & 255 }
+                if gu_write_byte(1, bv) < 0 { return -1 }
             }
         }
         return gu_write_byte(1, line_term)
     }
     let mut has_delim = false
     for j in 0..llen {
-        if gu_words_get_byte(line, loff + j) == delim_b {
+        let idx = loff + j
+        let wi = idx >> 3
+        let mut bv = 0
+        if wi >= 0 and wi < len(line) { bv = (line[wi] >> ((idx & 7) << 3)) & 255 }
+        if bv == delim_b {
             has_delim = true
             break
         }
     }
     if !has_delim {
         if !only_delim {
-            if gu_words_write_range(1, line, loff, llen) < 0 { return -1 }
+            for k in 0..llen {
+                let idx = loff + k
+                let wi = idx >> 3
+                let mut bv = 0
+                if wi >= 0 and wi < len(line) { bv = (line[wi] >> ((idx & 7) << 3)) & 255 }
+                if gu_write_byte(1, bv) < 0 { return -1 }
+            }
             return gu_write_byte(1, line_term)
         }
         return 0
@@ -96,12 +117,31 @@ fn cmd_cut_line(line: &[int], loff: int, llen: int, mode: int, delim_b: int, out
     let mut emitted = false
     let mut j = 0
     while j <= llen {
-        if j == llen or gu_words_get_byte(line, loff + j) == delim_b {
-            if cmd_cut_selected(field_no, starts, ends, nrange, complement) {
+        let idx = loff + j
+        let wi = idx >> 3
+        let mut bv = 0
+        if wi >= 0 and wi < len(line) { bv = (line[wi] >> ((idx & 7) << 3)) & 255 }
+        if j == llen or bv == delim_b {
+            let mut hit = false
+            for r in 0..nrange {
+                if field_no >= starts[r] and field_no <= ends[r] { hit = true; break }
+            }
+            if complement { hit = !hit }
+            if hit {
                 if emitted {
-                    if gu_write_str(1, out_delim) < 0 { return -1 }
+                    if odel_len >= 0 {
+                        for q in 0..odel_len {
+                            if gu_write_byte(1, i64(odel_bytes[clamp(q, 0, 4095)])) < 0 { return -1 }
+                        }
+                    } else if gu_write_byte(1, delim_b) < 0 { return -1 }
                 }
-                if gu_words_write_range(1, line, loff + fstart, j - fstart) < 0 { return -1 }
+                for k in fstart..j {
+                    let idx2 = loff + k
+                    let wi2 = idx2 >> 3
+                    let mut bv2 = 0
+                    if wi2 >= 0 and wi2 < len(line) { bv2 = (line[wi2] >> ((idx2 & 7) << 3)) & 255 }
+                    if gu_write_byte(1, bv2) < 0 { return -1 }
+                }
                 emitted = true
             }
             field_no = field_no + 1
@@ -112,7 +152,7 @@ fn cmd_cut_line(line: &[int], loff: int, llen: int, mode: int, delim_b: int, out
     return gu_write_byte(1, line_term)
 }
 
-fn cmd_cut_fd(fd: int, mode: int, delim_b: int, out_delim: str, only_delim: bool, starts: &[int], ends: &[int], nrange: int, complement: bool, line_term: int, label: str) -> int {
+fn cmd_cut_fd(fd: int, mode: int, delim_b: int, odel_bytes: &[u8], odel_len: int, only_delim: bool, starts: &[int], ends: &[int], nrange: int, complement: bool, line_term: int, label: str) -> int {
     let mut meta: [int; 2] = [0, 0]
     let mv: &mut [int] = &mut meta
     let b = gu_pbuf_read_fd(fd, alloc_buf(512), 0, mv)
@@ -129,7 +169,7 @@ fn cmd_cut_fd(fd: int, mode: int, delim_b: int, out_delim: str, only_delim: bool
     let mut i = 0
     while i < used {
         if gu_words_get_byte(wv, i) == line_term {
-            if cmd_cut_line(wv, lstart, i - lstart, mode, delim_b, out_delim, only_delim, starts, ends, nrange, complement, line_term) < 0 {
+            if cmd_cut_line(wv, lstart, i - lstart, mode, delim_b, odel_bytes, odel_len, only_delim, starts, ends, nrange, complement, line_term) < 0 {
                 status = 1
                 break
             }
@@ -138,7 +178,7 @@ fn cmd_cut_fd(fd: int, mode: int, delim_b: int, out_delim: str, only_delim: bool
         i = i + 1
     }
     if lstart < used and status == 0 {
-        if cmd_cut_line(wv, lstart, used - lstart, mode, delim_b, out_delim, only_delim, starts, ends, nrange, complement, line_term) < 0 {
+        if cmd_cut_line(wv, lstart, used - lstart, mode, delim_b, odel_bytes, odel_len, only_delim, starts, ends, nrange, complement, line_term) < 0 {
             status = 1
         }
     }
@@ -146,7 +186,7 @@ fn cmd_cut_fd(fd: int, mode: int, delim_b: int, out_delim: str, only_delim: bool
     return status
 }
 
-fn cmd_cut(arg_start: int, argc: int) -> int {
+fn cmd_cut_parse2(arg_start: int, argc: int, out: &mut [int]) -> int {
     let mut mode = -1 // 0=b/c, 1=f
     let mut list_spec = ""
     let mut delim_b = 9 // '\t'
@@ -182,27 +222,22 @@ fn cmd_cut(arg_start: int, argc: int) -> int {
             }
             i = i + 2
         } else {
-            let mut handled = false
-            match gu_long_opt_value(a, "--bytes") {
-                Some(v) => { mode = 0; list_spec = v; i = i + 1; handled = true }, None => {},
-            }
-            if !handled { match gu_long_opt_value(a, "--characters") {
-                Some(v) => { mode = 0; list_spec = v; i = i + 1; handled = true }, None => {},
-            }}
-            if !handled { match gu_long_opt_value(a, "--fields") {
-                Some(v) => { mode = 1; list_spec = v; i = i + 1; handled = true }, None => {},
-            }}
-            if !handled { match gu_long_opt_value(a, "--delimiter") {
-                Some(v) => {
-                    if str_len(v) > 1 { gu_err_msg("cut", "the delimiter must be a single character"); return 1 }
-                    delim_b = if str_len(v) == 0 { 0 } else { str_byte_at(v, 0) }
-                    i = i + 1; handled = true
+            let v1 = gu_long_opt_value(a, "--bytes")
+            match v1 { Some(v) => { mode = 0; list_spec = str_slice(a, 8, str_len(a)); i = i + 1; continue }, None => {}, }
+            let v2 = gu_long_opt_value(a, "--characters")
+            match v2 { Some(v) => { mode = 0; list_spec = str_slice(a, 13, str_len(a)); i = i + 1; continue }, None => {}, }
+            let v3 = gu_long_opt_value(a, "--fields")
+            match v3 { Some(v) => { mode = 1; list_spec = str_slice(a, 9, str_len(a)); i = i + 1; continue }, None => {}, }
+            let v4 = gu_long_opt_value(a, "--delimiter")
+            match v4 {
+                Some(dv) => {
+                    if str_len(dv) > 1 { gu_err_msg("cut", "the delimiter must be a single character"); return 1 }
+                    delim_b = if str_len(dv) == 0 { 0 } else { str_byte_at(dv, 0) }
+                    i = i + 1; continue
                 }, None => {},
-            }}
-            if !handled { match gu_long_opt_value(a, "--output-delimiter") {
-                Some(v) => { out_delim = v; have_out_delim = true; i = i + 1; handled = true }, None => {},
-            }}
-            if handled { continue }
+            }
+            let v5 = gu_long_opt_value(a, "--output-delimiter")
+            match v5 { Some(v) => { out_delim = str_slice(a, 19, str_len(a)); have_out_delim = true; i = i + 1; continue }, None => {}, }
             if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
                 let an = str_len(a)
                 let mut j = 1
@@ -235,38 +270,102 @@ fn cmd_cut(arg_start: int, argc: int) -> int {
             } else { break }
         }
     }
-    if mode < 0 {
-        gu_err_msg("cut", "you must specify a list of bytes, characters, or fields")
-        return 1
+    let mut slen = str_len(list_spec)
+    if slen > 4096 { slen = 4096 }
+    let mut olen2 = str_len(out_delim)
+    if olen2 > 4091 { olen2 = 4091 }
+    out[0] = i
+    out[1] = mode
+    out[2] = delim_b
+    out[3] = if have_out_delim { 1 } else { 0 }
+    out[4] = if only_delim { 1 } else { 0 }
+    out[5] = if complement { 1 } else { 0 }
+    out[6] = if zero { 1 } else { 0 }
+    out[8194] = slen
+    out[8195] = olen2
+    for k in 0..slen { out[7 + clamp(k, 0, 4095)] = str_byte_at(list_spec, k) & 255 }
+    for k in 0..olen2 { out[4103 + clamp(k, 0, 4090)] = str_byte_at(out_delim, k) & 255 }
+    return -1
+}
+
+fn cmd_cut_ranges(ov: &mut [int], sv0: &mut [int], ev0: &mut [int]) -> int {
+    let mut nrange = 0
+    {
+    let n = ov[8194]
+    if n == 0 { gu_err_msg("cut", "invalid byte, character or field list"); return 0 - 1 }
+    let mut ri = 0
+    let mut cnt = 0
+    while ri <= n {
+        if cnt >= 128 { gu_err_msg("cut", "invalid byte, character or field list"); return 0 - 1 }
+        let mut s = 0
+        let mut e = 0
+        let mut has_s = false
+        let mut has_e = false
+        let mut has_dash = false
+        while ri < n and gu_is_digit(ov[7 + clamp(ri, 0, 4095)]) {
+            has_s = true
+            s = s * 10 + (ov[7 + clamp(ri, 0, 4095)] - 48)
+            ri = ri + 1
+        }
+        if ri < n and ov[7 + clamp(ri, 0, 4095)] == 45 {
+            has_dash = true
+            ri = ri + 1
+            while ri < n and gu_is_digit(ov[7 + clamp(ri, 0, 4095)]) {
+                has_e = true
+                e = e * 10 + (ov[7 + clamp(ri, 0, 4095)] - 48)
+                ri = ri + 1
+            }
+        }
+        if !has_s and !has_e { gu_err_msg("cut", "invalid byte, character or field list"); return 0 - 1 }
+        if has_s and s == 0 { gu_err_msg("cut", "invalid byte, character or field list"); return 0 - 1 }
+        if has_e and e == 0 { gu_err_msg("cut", "invalid byte, character or field list"); return 0 - 1 }
+        if !has_dash {
+            sv0[cnt] = s
+            ev0[cnt] = s
+        } else {
+            let rs = if has_s { s } else { 1 }
+            let re = if has_e { e } else { 9223372036854775807 }
+            if rs > re { gu_err_msg("cut", "invalid byte, character or field list"); return 0 - 1 }
+            sv0[cnt] = rs
+            ev0[cnt] = re
+        }
+        cnt = cnt + 1
+        if ri == n { break }
+        let sep = ov[7 + clamp(ri, 0, 4095)]
+        if sep == 44 or sep == 32 or sep == 9 {
+            ri = ri + 1
+            if ri == n { gu_err_msg("cut", "invalid byte, character or field list"); return 0 - 1 }
+        } else {
+            gu_err_msg("cut", "invalid byte, character or field list"); return 0 - 1
+        }
     }
-    let mut starts: [int; 128] = [0; 128]
-    let mut ends: [int; 128] = [0; 128]
-    let mut cnt_arr: [int; 1] = [0]
-    let sv: &mut [int] = &mut starts
-    let ev: &mut [int] = &mut ends
-    let cv: &mut [int] = &mut cnt_arr
-    if !cmd_cut_parse_ranges(list_spec, sv, ev, cv) {
-        gu_err_msg("cut", "invalid byte, character or field list")
-        return 1
+    nrange = cnt
     }
-    let nrange = cv[0]
-    let mut dbuf: [u8; 1] = [u8(delim_b & 255)]
-    let dstr = bytes_as_str(&dbuf)
-    let odel = if have_out_delim { out_delim } else { dstr }
+    return nrange
+}
+
+fn cmd_cut_files(ov: &mut [int], odelv: &[u8], starts: &[int], ends: &[int], nrange: int, i0: int, argc: int) -> int {
+    let mode = ov[1]
+    let delim_b = ov[2]
+    let have_out_delim = ov[3] != 0
+    let only_delim = ov[4] != 0
+    let complement = ov[5] != 0
+    let zero = ov[6] != 0
+    let mut i = i0
     let line_term = if zero { 0 } else { 10 }
     if i >= argc {
-        return cmd_cut_fd(0, mode, delim_b, odel, only_delim, sv, ev, nrange, complement, line_term, "-")
+        return cmd_cut_fd(0, mode, delim_b, odelv, if have_out_delim { ov[8195] } else { 0 - 1 }, only_delim, &starts, &ends, nrange, complement, line_term, "-")
     }
     let mut status = 0
     while i < argc {
         let p = host_arg_at(i)
         if str_eq(p, "-") {
-            if cmd_cut_fd(0, mode, delim_b, odel, only_delim, sv, ev, nrange, complement, line_term, "-") != 0 { status = 1 }
+            if cmd_cut_fd(0, mode, delim_b, odelv, if have_out_delim { ov[8195] } else { 0 - 1 }, only_delim, &starts, &ends, nrange, complement, line_term, "-") != 0 { status = 1 }
         } else {
             let fd = host_open(p, 0)
             if fd < 0 { gu_err_path("cut", p, fd); status = 1 }
             else {
-                if cmd_cut_fd(fd, mode, delim_b, odel, only_delim, sv, ev, nrange, complement, line_term, p) != 0 { status = 1 }
+                if cmd_cut_fd(fd, mode, delim_b, odelv, if have_out_delim { ov[8195] } else { 0 - 1 }, only_delim, &starts, &ends, nrange, complement, line_term, p) != 0 { status = 1 }
                 let _c = host_close(fd)
             }
         }
@@ -274,7 +373,30 @@ fn cmd_cut(arg_start: int, argc: int) -> int {
     }
     return status
 }
-
+fn cmd_cut(arg_start: int, argc: int) -> int {
+    let mut out_arr: [int; 8196] = [0; 8196]
+    let ov: &mut [int] = &mut out_arr
+    let mut odel_buf: [u8; 4096] = [u8(0); 4096]
+    let odelv: &mut [u8] = &mut odel_buf
+    let pst = cmd_cut_parse2(arg_start, argc, ov)
+    if pst >= 0 { return pst }
+    if ov[1] < 0 {
+        gu_err_msg("cut", "you must specify a list of bytes, characters, or fields")
+        return 1
+    }
+    let mut k = 0
+    while k < ov[8195] {
+        odelv[clamp(k, 0, 4095)] = u8(ov[4103 + clamp(k, 0, 4090)] & 255)
+        k = k + 1
+    }
+    let mut starts: [int; 128] = [0; 128]
+    let mut ends: [int; 128] = [0; 128]
+    let sv: &mut [int] = &mut starts
+    let ev: &mut [int] = &mut ends
+    let nrange = cmd_cut_ranges(ov, sv, ev)
+    if nrange < 0 { return 1 }
+    return cmd_cut_files(ov, odelv, &starts, &ends, nrange, ov[0], argc)
+}
 // ---------- tr ----------
 fn cmd_tr_class_match(cls: str, b: int) -> bool {
     if str_eq(cls, "alnum") { return gu_is_alnum(b) }
@@ -412,7 +534,7 @@ fn cmd_tr_expand(s: str, out: &mut [int], cap: int) -> int {
     return cnt
 }
 
-fn cmd_tr(arg_start: int, argc: int) -> int {
+fn cmd_tr_parse(arg_start: int, argc: int, oout: &mut [int]) -> int {
     let mut complement = false
     let mut del_mode = false
     let mut squeeze = false
@@ -454,6 +576,16 @@ fn cmd_tr(arg_start: int, argc: int) -> int {
     }
     if rem > 2 { gu_err_msg("tr", "extra operand"); return 1 }
 
+    oout[0] = if complement { 1 } else { 0 }
+    oout[1] = if del_mode { 1 } else { 0 }
+    oout[2] = if squeeze { 1 } else { 0 }
+    oout[3] = if trunc_s1 { 1 } else { 0 }
+    oout[4] = rem
+    oout[5] = i
+    return 0 - 1
+}
+
+fn cmd_tr_build(complement: bool, del_mode: bool, squeeze: bool, trunc_s1: bool, rem: int, i: int, is1v: &mut [int], is2v: &mut [int], mv: &mut [int]) -> int {
     let mut raw1: [int; 1024] = [0; 1024]
     let mut raw2: [int; 1024] = [0; 1024]
     let mut s1: [int; 1024] = [0; 1024]
@@ -482,22 +614,16 @@ fn cmd_tr(arg_start: int, argc: int) -> int {
         for k in 0..n1_raw { s1v[k] = r1v[k] }
     }
 
-    let mut in_s1: [int; 256] = [0; 256]
-    let mut in_s2: [int; 256] = [0; 256]
-    let mut map: [int; 256] = [0; 256]
-    let is1: &mut [int] = &mut in_s1
-    let is2: &mut [int] = &mut in_s2
-    let mv: &mut [int] = &mut map
     for b in 0..256 { mv[b] = b }
 
     let mut map_n1 = n1
     if trunc_s1 and !del_mode and n2 < map_n1 { map_n1 = n2 }
     for k in 0..map_n1 {
         let b = clamp(s1v[k], 0, 255)
-        is1[b] = 1
+        is1v[b] = 1
     }
     if del_mode {
-        for k in 0..n1 { is1[clamp(s1v[k], 0, 255)] = 1 }
+        for k in 0..n1 { is1v[clamp(s1v[k], 0, 255)] = 1 }
     }
     if rem >= 2 and !del_mode {
         if n2 == 0 { gu_err_msg("tr", "when not truncating set1, string2 must be non-empty"); return 1 }
@@ -506,13 +632,17 @@ fn cmd_tr(arg_start: int, argc: int) -> int {
             let dst = if k < n2 { r2v[k] } else { r2v[n2 - 1] }
             mv[src] = clamp(dst, 0, 255)
         }
-        for k in 0..n2 { is2[clamp(r2v[k], 0, 255)] = 1 }
+        for k in 0..n2 { is2v[clamp(r2v[k], 0, 255)] = 1 }
     } else if del_mode and squeeze and rem >= 2 {
-        for k in 0..n2 { is2[clamp(r2v[k], 0, 255)] = 1 }
+        for k in 0..n2 { is2v[clamp(r2v[k], 0, 255)] = 1 }
     } else if squeeze and rem == 1 {
-        for k in 0..n1 { is2[clamp(s1v[k], 0, 255)] = 1 }
+        for k in 0..n1 { is2v[clamp(s1v[k], 0, 255)] = 1 }
     }
 
+    return 0
+}
+
+fn cmd_tr_io(del_mode: bool, squeeze: bool, rem: int, is1: &[int], is2: &[int], mv: &[int]) -> int {
     let mut rbuf: [u8; 16384] = [u8(0); 16384]
     let mut obuf: [u8; 16384] = [u8(0); 16384]
     let rv: &mut [u8] = &mut rbuf
@@ -545,7 +675,27 @@ fn cmd_tr(arg_start: int, argc: int) -> int {
     }
     return 0
 }
-
+fn cmd_tr(arg_start: int, argc: int) -> int {
+    let mut oout_arr: [int; 6] = [0, 0, 0, 0, 0, 0]
+    let oov: &mut [int] = &mut oout_arr
+    let pst = cmd_tr_parse(arg_start, argc, oov)
+    if pst >= 0 { return pst }
+    let complement = oov[0] != 0
+    let del_mode = oov[1] != 0
+    let squeeze = oov[2] != 0
+    let trunc_s1 = oov[3] != 0
+    let rem = oov[4]
+    let ii = oov[5]
+    let mut in_s1: [int; 256] = [0; 256]
+    let mut in_s2: [int; 256] = [0; 256]
+    let mut map: [int; 256] = [0; 256]
+    let is1v: &mut [int] = &mut in_s1
+    let is2v: &mut [int] = &mut in_s2
+    let mv: &mut [int] = &mut map
+    let brc = cmd_tr_build(complement, del_mode, squeeze, trunc_s1, rem, ii, is1v, is2v, mv)
+    if brc != 0 { return brc }
+    return cmd_tr_io(del_mode, squeeze, rem, is1v, is2v, mv)
+}
 // ---------- uniq ----------
 fn cmd_uniq_skip_offset(words: &[int], loff: int, llen: int, skip_fields: int, skip_chars: int) -> int {
     let mut p = 0
@@ -587,7 +737,7 @@ fn cmd_uniq_emit(out_fd: int, words: &[int], off: int, llen: int, show_count: bo
     return gu_write_byte(out_fd, line_term)
 }
 
-fn cmd_uniq(arg_start: int, argc: int) -> int {
+fn cmd_uniq_parse(arg_start: int, argc: int, oout: &mut [int]) -> int {
     let mut show_count = false
     let mut only_dup = false
     let mut all_dup = false
@@ -658,6 +808,21 @@ fn cmd_uniq(arg_start: int, argc: int) -> int {
         gu_err_msg("uniq", "printing all duplicated lines and repeat counts is meaningless")
         return 1
     }
+    oout[0] = if show_count { 1 } else { 0 }
+    oout[1] = if only_dup { 1 } else { 0 }
+    oout[2] = if all_dup { 1 } else { 0 }
+    oout[3] = if only_uniq { 1 } else { 0 }
+    oout[4] = if ignore_case { 1 } else { 0 }
+    oout[5] = skip_fields
+    oout[6] = skip_chars
+    oout[7] = check_chars
+    oout[8] = if zero { 1 } else { 0 }
+    oout[9] = i
+    return 0 - 1
+}
+
+fn cmd_uniq_run(show_count: bool, only_dup: bool, all_dup: bool, only_uniq: bool, ignore_case: bool, skip_fields: int, skip_chars: int, check_chars: int, zero: bool, i: int, argc: int) -> int {
+    let rem = argc - i
     let rem = argc - i
     if rem > 2 { gu_err_msg("uniq", "extra operand"); return 1 }
     let in_path = if rem >= 1 { host_arg_at(i) } else { "-" }
@@ -741,6 +906,13 @@ fn cmd_uniq(arg_start: int, argc: int) -> int {
     return status
 }
 
+fn cmd_uniq(arg_start: int, argc: int) -> int {
+    let mut oout_arr: [int; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let oov: &mut [int] = &mut oout_arr
+    let pst = cmd_uniq_parse(arg_start, argc, oov)
+    if pst >= 0 { return pst }
+    return cmd_uniq_run(oov[0] != 0, oov[1] != 0, oov[2] != 0, oov[3] != 0, oov[4] != 0, oov[5], oov[6], oov[7], oov[8] != 0, oov[9], argc)
+}
 // ---------- tac ----------
 fn cmd_tac_match_sep(words: &[int], pos: int, used: int, sep: str) -> bool {
     let sn = str_len(sep)
@@ -1150,7 +1322,7 @@ fn cmd_sort_cmp_lines(words: &[int], a_off: int, a_len: int, b_off: int, b_len: 
     return r
 }
 
-fn cmd_sort(arg_start: int, argc: int) -> int {
+fn cmd_sort_parse(arg_start: int, argc: int, oout: &mut [int]) -> int {
     let mut reverse = false
     let mut numeric = false
     let mut human = false
@@ -1169,8 +1341,8 @@ fn cmd_sort(arg_start: int, argc: int) -> int {
     let kv: &mut [int] = &mut k_arr
     let mut out_path = ""
     let mut have_out = false
-    let mut files: [str; 128] = [""; 128]
-    let fv: &mut [str] = &mut files
+    let mut out_aidx = 0 - 1
+    let mut out_off = 0
     let mut nfiles = 0
     let mut i = arg_start
     let mut end_opts = false
@@ -1203,7 +1375,7 @@ fn cmd_sort(arg_start: int, argc: int) -> int {
                 if !cmd_sort_parse_key(val, kv) { gu_err_msg("sort", "invalid key"); return 2 }
                 has_key = true
             } else {
-                out_path = val; have_out = true
+                out_path = val; have_out = true; out_aidx = i + 1; out_off = 0
             }
             i = i + 2
         } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) != 45 {
@@ -1224,12 +1396,16 @@ fn cmd_sort(arg_start: int, argc: int) -> int {
                 else if c == 122 { zero = true; j = j + 1 }
                 else if c == 116 or c == 107 or c == 111 {
                     let mut val = ""
+                    let mut vai = i
+                    let mut voff = 0
                     if j + 1 < an {
                         val = str_slice(a, j + 1, an)
+                        voff = j + 1
                     } else {
                         if i + 1 >= argc { gu_err_opt_req_arg("sort", c); return 2 }
                         i = i + 1
                         val = host_arg_at(i)
+                        vai = i
                     }
                     if c == 116 {
                         if str_len(val) != 1 { gu_err_msg("sort", "multi-character tab not supported"); return 2 }
@@ -1238,7 +1414,7 @@ fn cmd_sort(arg_start: int, argc: int) -> int {
                         if !cmd_sort_parse_key(val, kv) { gu_err_msg("sort", "invalid key"); return 2 }
                         has_key = true
                     } else {
-                        out_path = val; have_out = true
+                        out_path = val; have_out = true; out_aidx = vai; out_off = voff
                     }
                     break
                 } else { gu_err_invalid_opt("sort", c); return 2 }
@@ -1247,43 +1423,81 @@ fn cmd_sort(arg_start: int, argc: int) -> int {
         } else if str_len(a) >= 2 and str_byte_at(a, 0) == 45 and str_byte_at(a, 1) == 45 {
             gu_err_unrec_opt("sort", a); return 2
         } else {
-            if nfiles < 128 { fv[nfiles] = a; nfiles = nfiles + 1 }
+            if nfiles < 128 { oout[22 + nfiles] = i; nfiles = nfiles + 1 }
             i = i + 1
         }
     }
     while i < argc {
-        if nfiles < 128 { fv[nfiles] = host_arg_at(i); nfiles = nfiles + 1 }
+        if nfiles < 128 { oout[22 + nfiles] = i; nfiles = nfiles + 1 }
         i = i + 1
     }
 
+    oout[0] = if reverse { 1 } else { 0 }
+    oout[1] = if numeric { 1 } else { 0 }
+    oout[2] = if human { 1 } else { 0 }
+    oout[3] = if fold_case { 1 } else { 0 }
+    oout[4] = if skip_blanks { 1 } else { 0 }
+    oout[5] = if dict_order { 1 } else { 0 }
+    oout[6] = if ignore_nonprint { 1 } else { 0 }
+    oout[7] = if unique { 1 } else { 0 }
+    oout[8] = if stable { 1 } else { 0 }
+    oout[9] = if check_only { 1 } else { 0 }
+    oout[10] = if zero { 1 } else { 0 }
+    oout[11] = if has_sep { 1 } else { 0 }
+    oout[12] = sep
+    oout[13] = if has_key { 1 } else { 0 }
+    oout[14] = kv[0]
+    oout[15] = kv[1]
+    oout[16] = kv[2]
+    oout[17] = kv[3]
+    oout[18] = kv[4]
+    oout[19] = if have_out { 1 } else { 0 }
+    oout[20] = 0
+    oout[21] = nfiles
+    oout[4248] = out_aidx
+    oout[4249] = out_off
+    return 0 - 1
+}
+
+struct SortBufs {
+    data: OwnedBuf,
+    lines: OwnedBuf,
+    used: int,
+    nlines: int,
+    code: int,
+}
+
+fn cmd_sort_load(oout: &mut [int]) -> SortBufs {
+    let nfiles = oout[21]
     // Concatenate all input files into `data` OwnedBuf
     let mut data = alloc_buf(512)
+    let mut lines = alloc_buf(512)
+    let mut line_cap2 = 256
     let mut used = 0
     let mut meta: [int; 2] = [0, 0]
     let mv: &mut [int] = &mut meta
     if nfiles == 0 {
         data = gu_pbuf_read_fd(0, data, 0, mv)
         used = mv[0]
-        if mv[1] < 0 { free_buf(data); gu_err_path("sort", "-", mv[1]); return 2 }
+        if mv[1] < 0 { gu_err_path("sort", "-", mv[1]); return new SortBufs { data: data, lines: lines, used: used, nlines: 0, code: 2 } }
     } else {
         for fi in 0..nfiles {
-            let p = fv[fi]
+            let p = host_arg_at(oout[22 + fi])
             let fd = if str_eq(p, "-") { 0 } else { host_open(p, 0) }
-            if fd < 0 { free_buf(data); gu_err_path("sort", p, fd); return 2 }
+            if fd < 0 { gu_err_path("sort", p, fd); return new SortBufs { data: data, lines: lines, used: used, nlines: 0, code: 2 } }
             mv[1] = 0
             data = gu_pbuf_read_fd(fd, data, used, mv)
             used = mv[0]
             if !str_eq(p, "-") { let _c = host_close(fd) }
-            if mv[1] < 0 { free_buf(data); gu_err_path("sort", p, mv[1]); return 2 }
+            if mv[1] < 0 { gu_err_path("sort", p, mv[1]); return new SortBufs { data: data, lines: lines, used: used, nlines: 0, code: 2 } }
         }
     }
 
-    let line_term = if zero { 0 } else { 10 }
+    let line_term = if oout[10] != 0 { 0 } else { 10 }
     let wv: &[int] = slice_from_buf(data, buf_len(data))
 
     // Index lines as (offset, length) pairs in `lines` OwnedBuf
-    let mut line_cap = 256
-    let mut lines = alloc_buf(line_cap * 2)
+    let mut line_cap = line_cap2
     let mut nlines = 0
     let mut pos = 0
     while pos < used {
@@ -1300,62 +1514,46 @@ fn cmd_sort(arg_start: int, argc: int) -> int {
         nlines = nlines + 1
     }
 
-    let kf = kv[4]
-    let eff_numeric = numeric or (kf & 1) != 0
-    let eff_human = human or (kf & 2) != 0
-    let eff_reverse = if (kf & 4) != 0 { true } else { reverse }
-    let eff_fold = fold_case or (kf & 8) != 0
-    let eff_blanks = skip_blanks or (kf & 16) != 0
-    let eff_dict = dict_order or (kf & 32) != 0
-    let eff_nonprint = ignore_nonprint or (kf & 64) != 0
-    let opts = new SortOpts {
-        reverse: eff_reverse, numeric: eff_numeric, human: eff_human, fold_case: eff_fold,
-        skip_blanks: eff_blanks, dict_order: eff_dict, ignore_nonprint: eff_nonprint,
-        unique: unique, stable: stable, check_only: check_only, zero: zero,
-        has_sep: has_sep, sep: sep, has_key: has_key,
-        key_start_field: kv[0], key_end_field: kv[2],
-        key_start_char: kv[1], key_end_char: kv[3],
-    }
+    return new SortBufs { data: data, lines: lines, used: used, nlines: nlines, code: 0 - 1 }
+}
 
+fn cmd_sort_merge(sb: SortBufs, opts: SortOpts, check_only: bool, uniq_flag: bool) -> SortBufs {
+    let wv: &[int] = slice_from_buf(sb.data, buf_len(sb.data))
     if check_only {
-        for idx in 1..nlines {
-            let ao = buf_read(lines, (idx - 1) * 2, 0)
-            let al = buf_read(lines, (idx - 1) * 2 + 1, 0)
-            let bo = buf_read(lines, idx * 2, 0)
-            let bl = buf_read(lines, idx * 2 + 1, 0)
+        for idx in 1..sb.nlines {
+            let ao = buf_read(sb.lines, (idx - 1) * 2, 0)
+            let al = buf_read(sb.lines, (idx - 1) * 2 + 1, 0)
+            let bo = buf_read(sb.lines, idx * 2, 0)
+            let bl = buf_read(sb.lines, idx * 2 + 1, 0)
             let c = cmd_sort_cmp_lines(wv, ao, al, bo, bl, opts, false)
-            if c > 0 or (unique and c == 0) {
-                free_buf(lines)
-                free_buf(data)
+            if c > 0 or (uniq_flag and c == 0) {
                 gu_err_msg("sort", "disorder detected")
-                return 1
+                return new SortBufs { data: sb.data, lines: sb.lines, used: sb.used, nlines: sb.nlines, code: 1 }
             }
         }
-        free_buf(lines)
-        free_buf(data)
-        return 0
+        return new SortBufs { data: sb.data, lines: sb.lines, used: sb.used, nlines: sb.nlines, code: 0 }
     }
 
     // Bottom-up iterative stable merge sort on (off, len) pairs
-    let mut tmp_words = nlines * 2
+    let mut tmp_words = sb.nlines * 2
     if tmp_words < 2 { tmp_words = 2 }
     let mut tmp = alloc_buf(tmp_words)
     let mut width = 1
-    while width < nlines {
+    while width < sb.nlines {
         let mut left = 0
-        while left < nlines {
+        while left < sb.nlines {
             let mut mid = left + width
-            if mid > nlines { mid = nlines }
+            if mid > sb.nlines { mid = sb.nlines }
             let mut right = left + width * 2
-            if right > nlines { right = nlines }
+            if right > sb.nlines { right = sb.nlines }
             let mut lp = left
             let mut rp = mid
             let mut out_p = left
             while lp < mid and rp < right {
-                let lo = buf_read(lines, lp * 2, 0)
-                let ll = buf_read(lines, lp * 2 + 1, 0)
-                let ro = buf_read(lines, rp * 2, 0)
-                let rl = buf_read(lines, rp * 2 + 1, 0)
+                let lo = buf_read(sb.lines, lp * 2, 0)
+                let ll = buf_read(sb.lines, lp * 2 + 1, 0)
+                let ro = buf_read(sb.lines, rp * 2, 0)
+                let rl = buf_read(sb.lines, rp * 2 + 1, 0)
                 if cmd_sort_cmp_lines(wv, lo, ll, ro, rl, opts, false) <= 0 {
                     buf_write(tmp, out_p * 2, lo)
                     buf_write(tmp, out_p * 2 + 1, ll)
@@ -1368,53 +1566,130 @@ fn cmd_sort(arg_start: int, argc: int) -> int {
                 out_p = out_p + 1
             }
             while lp < mid {
-                buf_write(tmp, out_p * 2, buf_read(lines, lp * 2, 0))
-                buf_write(tmp, out_p * 2 + 1, buf_read(lines, lp * 2 + 1, 0))
+                buf_write(tmp, out_p * 2, buf_read(sb.lines, lp * 2, 0))
+                buf_write(tmp, out_p * 2 + 1, buf_read(sb.lines, lp * 2 + 1, 0))
                 lp = lp + 1; out_p = out_p + 1
             }
             while rp < right {
-                buf_write(tmp, out_p * 2, buf_read(lines, rp * 2, 0))
-                buf_write(tmp, out_p * 2 + 1, buf_read(lines, rp * 2 + 1, 0))
+                buf_write(tmp, out_p * 2, buf_read(sb.lines, rp * 2, 0))
+                buf_write(tmp, out_p * 2 + 1, buf_read(sb.lines, rp * 2 + 1, 0))
                 rp = rp + 1; out_p = out_p + 1
             }
             left = left + width * 2
         }
-        buf_copy(lines, 0, tmp, 0, nlines * 2)
+        buf_copy(sb.lines, 0, tmp, 0, sb.nlines * 2)
         width = width * 2
     }
     free_buf(tmp)
 
-    let out_fd = if have_out { host_open(out_path, 1) } else { 1 }
-    if out_fd < 0 {
-        free_buf(lines)
-        free_buf(data)
-        gu_err_path("sort", out_path, out_fd)
-        return 2
-    }
+    return new SortBufs { data: sb.data, lines: sb.lines, used: sb.used, nlines: sb.nlines, code: 0 - 1 }
+}
 
+fn cmd_sort_emit(sb: SortBufs, out_fd: int, opts: SortOpts, line_term: int, uniq_flag: bool) -> SortBufs {
+    let wv: &[int] = slice_from_buf(sb.data, buf_len(sb.data))
     let mut status = 0
     let mut prev_off = 0
     let mut prev_len = 0
     let mut have_prev = false
-    for idx in 0..nlines {
-        let co = buf_read(lines, idx * 2, 0)
-        let cl = buf_read(lines, idx * 2 + 1, 0)
-        if unique and have_prev {
+    for idx in 0..sb.nlines {
+        let co = buf_read(sb.lines, idx * 2, 0)
+        let cl = buf_read(sb.lines, idx * 2 + 1, 0)
+        if uniq_flag and have_prev {
             if cmd_sort_cmp_lines(wv, prev_off, prev_len, co, cl, opts, true) == 0 {
                 continue
             }
         }
-        if gu_words_write_range(out_fd, wv, co, cl) < 0 { status = 2; break }
+        {
+            let mut j = 0
+            while j < cl {
+                let wi = (co + j) >> 3
+                let sh = ((co + j) & 7) << 3
+                if gu_write_byte(out_fd, (wv[clamp(wi, 0, 1000000000)] >> sh) & 255) < 0 { status = 2; break }
+                j = j + 1
+            }
+            if status != 0 { break }
+        }
         if gu_write_byte(out_fd, line_term) < 0 { status = 2; break }
         prev_off = co
         prev_len = cl
         have_prev = true
     }
 
-    free_buf(lines)
-    free_buf(data)
+    return new SortBufs { data: sb.data, lines: sb.lines, used: sb.used, nlines: sb.nlines, code: status }
+}
+
+fn cmd_sort_run(oout: &mut [int], out_path: str) -> int {
+    let have_out = oout[19] != 0
+    let mut sb = cmd_sort_load(oout)
+    if sb.code >= 0 {
+        let c0 = sb.code
+        let d0 = sb.data
+        let l0 = sb.lines
+        free_buf(l0)
+        free_buf(d0)
+        return c0
+    }
+    let line_term = if oout[10] != 0 { 0 } else { 10 }
+    let kf = oout[18]
+    let eff_numeric = oout[1] != 0 or (kf & 1) != 0
+    let eff_human = oout[2] != 0 or (kf & 2) != 0
+    let eff_reverse = if (kf & 4) != 0 { true } else { oout[0] != 0 }
+    let eff_fold = oout[3] != 0 or (kf & 8) != 0
+    let eff_blanks = oout[4] != 0 or (kf & 16) != 0
+    let eff_dict = oout[5] != 0 or (kf & 32) != 0
+    let eff_nonprint = oout[6] != 0 or (kf & 64) != 0
+    let opts = new SortOpts {
+        reverse: eff_reverse, numeric: eff_numeric, human: eff_human, fold_case: eff_fold,
+        skip_blanks: eff_blanks, dict_order: eff_dict, ignore_nonprint: eff_nonprint,
+        unique: oout[7] != 0, stable: oout[8] != 0, check_only: oout[9] != 0, zero: oout[10] != 0,
+        has_sep: oout[11] != 0, sep: oout[12], has_key: oout[13] != 0,
+        key_start_field: oout[14], key_end_field: oout[16],
+        key_start_char: oout[15], key_end_char: oout[17],
+    }
+
+    sb = cmd_sort_merge(sb, opts, oout[9] != 0, oout[7] != 0)
+    if sb.code >= 0 {
+        let c0 = sb.code
+        let d0 = sb.data
+        let l0 = sb.lines
+        free_buf(l0)
+        free_buf(d0)
+        return c0
+    }
+    let mut out_fd = 1
+    if have_out { out_fd = host_open(out_path, 1) }
+    if out_fd < 0 {
+        let d0 = sb.data
+        let l0 = sb.lines
+        free_buf(l0)
+        free_buf(d0)
+        let pa = host_arg_at(oout[4248])
+        let pstr = str_slice(pa, oout[4249], str_len(pa))
+        gu_err_path("sort", pstr, out_fd)
+        return 2
+    }
+
+    sb = cmd_sort_emit(sb, out_fd, opts, line_term, oout[7] != 0)
+    let mut status = sb.code
+    let d0 = sb.data
+    let l0 = sb.lines
+    free_buf(l0)
+    free_buf(d0)
     if have_out {
         if host_close(out_fd) < 0 { status = 2 }
     }
     return status
+}
+
+fn cmd_sort(arg_start: int, argc: int) -> int {
+    let mut oout_arr: [int; 8196] = [0; 8196]
+    let oov: &mut [int] = &mut oout_arr
+    let pst = cmd_sort_parse(arg_start, argc, oov)
+    if pst >= 0 { return pst }
+    let mut out_path = ""
+    if oov[4248] >= 0 {
+        let pa = host_arg_at(oov[4248])
+        out_path = str_slice(pa, oov[4249], str_len(pa))
+    }
+    return cmd_sort_run(oov, out_path)
 }
